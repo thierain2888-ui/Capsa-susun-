@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Beta39 Scanner</string>
+    <string name="default_server_url">https://ais-pre-g6neeuo6q7jiul62hnlgpt-885793803092.asia-northeast1.run.app</string>
+</resources>

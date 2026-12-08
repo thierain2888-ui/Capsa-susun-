@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Beta39" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorPrimary">#F5B014</item>
+        <item name="colorOnPrimary">#090E0C</item>
+        <item name="android:windowBackground">#0A0F14</item>
+        <item name="android:statusBarColor">#0A0F14</item>
+        <item name="android:navigationBarColor">#0A0F14</item>
+    </style>
+</resources>

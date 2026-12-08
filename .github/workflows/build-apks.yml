@@ -1,0 +1,63 @@
+name: Build Beta39 & Induk APKs
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apks:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build 2 Separate APKs (Beta39 & Induk)
+        run: gradle -p android :beta39:assembleDebug :induk:assembleDebug --no-daemon
+
+      - name: Prepare APK artifacts
+        run: |
+          mkdir -p release-apks
+          cp android/beta39/build/outputs/apk/debug/beta39-debug.apk release-apks/Beta39-KoinMengambang-P1-P2-P3.apk
+          cp android/induk/build/outputs/apk/debug/induk-debug.apk release-apks/Induk-FriendlyDisplay.apk
+
+      - name: Upload Beta39 APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Beta39-KoinMengambang-APK
+          path: release-apks/Beta39-KoinMengambang-P1-P2-P3.apk
+          retention-days: 90
+
+      - name: Upload Induk Friendly Display APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Induk-FriendlyDisplay-APK
+          path: release-apks/Induk-FriendlyDisplay.apk
+          retention-days: 90
+
+      - name: Publish APKs to GitHub Releases
+        continue-on-error: true
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apks-latest
+          name: Capsa Susun APKs (Beta39 & Induk Terpisah)
+          files: |
+            release-apks/Beta39-KoinMengambang-P1-P2-P3.apk
+            release-apks/Induk-FriendlyDisplay.apk

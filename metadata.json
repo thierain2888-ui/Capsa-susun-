@@ -1,0 +1,6 @@
+{
+  "name": "Capsa Susun — 4 HP Sinkron",
+  "description": "Sinkronisasi 4 HP pemain Capsa Susun secara real-time dengan penyusun kombinasi 3-5-5 otomatis dan pelacak 52 kartu.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -224,7 +224,9 @@ export function evaluate5CardScore(
   }
 
   if (isFlush) {
-    return encodeScore(5, r0, r1, r2, r3, r4);
+    // IDNPoker tutorial rule: Flush compares suit first (♠=4 > ♥=3 > ♣=2 > ♦=1),
+    // then descending ranks (Q♠ beats A♣ in tutorial screenshot).
+    return encodeScore(5, suits[0], r0, r1, r2, r3);
   }
 
   if (straightHigh > 0) {
@@ -293,7 +295,10 @@ export function evaluateHand(cards: string[]): HandEvaluation {
     if (category === 8) return { category, label: `Straight Flush (${l1})`, score };
     if (category === 7) return { category, label: `Four of a Kind ${l1}`, score };
     if (category === 6) return { category, label: `Full House ${l1}-${l2}`, score };
-    if (category === 5) return { category, label: `Flush (${l1})`, score };
+    if (category === 5) {
+      const flushSuit = parsed[0]?.suitSymbol ?? '';
+      return { category, label: `Flush (${l2}${flushSuit})`, score };
+    }
     if (category === 4) return { category, label: `Straight (${l1})`, score };
     if (category === 3) return { category, label: `Three of a Kind ${l1}`, score };
     if (category === 2) return { category, label: `Two Pair ${l1}-${l2}`, score };
@@ -722,3 +727,944 @@ export function compareCapsaPlayers(
 export function getCardCategoryName(cat: number): string {
   return CATEGORY_NAMES[cat] ?? 'High Card';
 }
+
+export interface IdnSeatScoreSummary {
+  seat: number;
+  frontPts: number;
+  middlePts: number;
+  backPts: number;
+  scoopBonus: number; // +3 per swept opponent, -3 per sweep lost (+9 / -3 in Raja Keliling)
+  rajaBonus: number; // +27 for sweeping all 3 opponents in 4-player table, -9 for each victim
+  totalPts: number;
+  isRajaKeliling: boolean;
+  sweptOpponents: number;
+  sweptByOpponents: number;
+}
+
+/**
+ * Exact IDNPoker 4-player table scoring verified from the user's tutorial screenshot:
+ * - Row win/loss/tie vs each opponent: +1 / 0 / -1 (shown as green/red square beside each row)
+ * - Tembus (3-0 sweep vs 1 opponent): +3 bonus / -3 penalty (green/red circle)
+ * - Raja Keliling (sweep ALL 3 opponents in 4-player table): +27 bonus / -9 each victim (second circle)
+ * Example from tutorial: Bottom (+3/+3/+3, +9, +27) = +45; Left (+1/-3/+1, -3, -9) = -13;
+ * Top (-1/-1/-1, -3, -9) = -15; Right (-3/+1/-3, -3, -9) = -17. Sum = 0.
+ */
+export function calculateIdnTableScores(
+  seats: Array<{ seat: number; cards: string[]; arrangement: CapsaArrangement | null }>,
+): Record<number, IdnSeatScoreSummary> {
+  const ready = seats.filter((s) => s.cards.length === 13 && s.arrangement);
+  const map: Record<number, IdnSeatScoreSummary> = {};
+  for (const s of ready) {
+    map[s.seat] = {
+      seat: s.seat,
+      frontPts: 0,
+      middlePts: 0,
+      backPts: 0,
+      scoopBonus: 0,
+      rajaBonus: 0,
+      totalPts: 0,
+      isRajaKeliling: false,
+      sweptOpponents: 0,
+      sweptByOpponents: 0,
+    };
+  }
+  if (ready.length < 2) return map;
+
+  for (let i = 0; i < ready.length; i++) {
+    for (let j = i + 1; j < ready.length; j++) {
+      const a = ready[i];
+      const b = ready[j];
+      if (!a.arrangement || !b.arrangement) continue;
+      const res = compareCapsaPlayers(a.arrangement, b.arrangement);
+      const sa = map[a.seat];
+      const sb = map[b.seat];
+      sa.frontPts += res.frontWin;
+      sb.frontPts -= res.frontWin;
+      sa.middlePts += res.middleWin;
+      sb.middlePts -= res.middleWin;
+      sa.backPts += res.backWin;
+      sb.backPts -= res.backWin;
+
+      if (res.isScoop) {
+        if (res.frontWin === 1 || res.pointsDelta > 0) {
+          sa.scoopBonus += 3;
+          sb.scoopBonus -= 3;
+          sa.sweptOpponents += 1;
+          sb.sweptByOpponents += 1;
+        } else if (res.frontWin === -1 || res.pointsDelta < 0) {
+          sa.scoopBonus -= 3;
+          sb.scoopBonus += 3;
+          sa.sweptByOpponents += 1;
+          sb.sweptOpponents += 1;
+        }
+      }
+    }
+  }
+
+  // Raja Keliling bonus (+27 / -9 each) applies when 4 players are active and one sweeps all 3
+  if (ready.length === 4) {
+    const raja = ready.find((s) => map[s.seat].sweptOpponents === 3);
+    if (raja) {
+      map[raja.seat].isRajaKeliling = true;
+      map[raja.seat].rajaBonus = 27;
+      for (const s of ready) {
+        if (s.seat !== raja.seat) {
+          map[s.seat].rajaBonus = -9;
+        }
+      }
+    }
+  }
+
+  for (const s of ready) {
+    const st = map[s.seat];
+    st.totalPts = st.frontPts + st.middlePts + st.backPts + st.scoopBonus + st.rajaBonus;
+  }
+
+  return map;
+}
+
+// ============================================================================
+// ANTI-BUST / ROBUST OPPONENT-PIVOT SOLVER
+// Evaluates our candidate arrangements against ALL diverse valid rearrangements
+// (pivots) of each opponent's 13 cards — e.g. breaking Full House / Flush to
+// attack Front/Middle and scoop (tembus) a fragile counter.
+// ============================================================================
+
+export type AntiBustMode = 'raja_keliling' | 'anti_bust' | 'draw_safe' | 'balanced' | 'aggressive';
+
+export interface OpponentHandInput {
+  seat: number;
+  name: string;
+  cards: string[];
+  apparentArrangement?: CapsaArrangement | null;
+}
+
+export interface RowComparison {
+  frontWin: -1 | 0 | 1;
+  middleWin: -1 | 0 | 1;
+  backWin: -1 | 0 | 1;
+  pointsDelta: number;
+  isScoop: boolean;
+}
+
+export interface EncodedArrangement {
+  front: string[];
+  middle: string[];
+  back: string[];
+  fScore: number;
+  mScore: number;
+  bScore: number;
+  fCat: number;
+  mCat: number;
+  bCat: number;
+  heuristic: number;
+  weight: number; // Probability/realism weight when modeling opponent pivots
+  sig: string;
+}
+
+export interface OpponentThreatDetail {
+  seat: number;
+  name: string;
+  apparentArrangement: CapsaArrangement;
+  apparentLabels: { front: string; middle: string; back: string };
+  apparentResult: RowComparison;
+  worstPivotArrangement: CapsaArrangement;
+  worstPivotLabels: { front: string; middle: string; back: string };
+  worstPivotResult: RowComparison;
+  pivotReason: string;
+  canSwitchAndBust: boolean; // True if opponent can rearrange from apparent -> pivot to sweep us
+  bustCount: number;
+  totalVariations: number;
+  bustRatePct: number;
+  avgScore: number;
+}
+
+export interface EvaluatedAgainstOpponents {
+  arrangement: CapsaArrangement;
+  frontEval: HandEvaluation;
+  middleEval: HandEvaluation;
+  backEval: HandEvaluation;
+  worstScore: number; // Minimax sum/worst across opponents if every opponent picks their best counter-pivot
+  avgScore: number; // Expected weighted score across opponent variations
+  apparentScore: number; // Score against opponent's apparent/initial layout (A)
+  bustCount: number; // Total opponent variations across opponents that sweep (tembus) us
+  scoopWinCount: number; // Total opponent variations that WE sweep (tembus) on all 3 rows
+  scoopWinRatePct: number;
+  isGuaranteedRajaKeliling: boolean; // Sweeps ALL valid variations of ALL selected opponents
+  isApparentRajaKeliling: boolean; // Sweeps apparent layout (A) of ALL selected opponents
+  drawCount: number; // Exact total draw (0 poin) variations
+  rowDrawCount: number; // Total individual row ties across variations
+  nonLossCount: number; // Variations where player does not lose (pointsDelta >= 0)
+  nonLossRatePct: number;
+  totalVariations: number;
+  bustRatePct: number;
+  perOpponent: OpponentThreatDetail[];
+  primaryThreat: OpponentThreatDetail | null;
+}
+
+export interface AntiBustRecommendation extends EvaluatedAgainstOpponents {
+  mode: AntiBustMode;
+  title: string;
+  shortTitle: string;
+  description: string;
+}
+
+export interface AntiBustAnalysis {
+  rajaKeliling: AntiBustRecommendation | null;
+  antiBust: AntiBustRecommendation;
+  drawSafe: AntiBustRecommendation;
+  balanced: AntiBustRecommendation;
+  aggressive: AntiBustRecommendation;
+  recommendations: AntiBustRecommendation[];
+  totalOpponentVariations: number;
+  warningSummary: string;
+  aggressiveIsTrap: boolean;
+  bustReducedFrom: number;
+  bustReducedTo: number;
+}
+
+export function isSameArrangement(a: CapsaArrangement | null | undefined, b: CapsaArrangement | null | undefined): boolean {
+  if (!a || !b) return false;
+  return (
+    a.front.length === 3 &&
+    b.front.length === 3 &&
+    a.middle.length === 5 &&
+    b.middle.length === 5 &&
+    a.back.length === 5 &&
+    b.back.length === 5 &&
+    sortCardsDesc(a.front).join(',') === sortCardsDesc(b.front).join(',') &&
+    sortCardsDesc(a.middle).join(',') === sortCardsDesc(b.middle).join(',') &&
+    sortCardsDesc(a.back).join(',') === sortCardsDesc(b.back).join(',')
+  );
+}
+
+function bonusFrontCat(cat: number): number {
+  return cat === 3 ? 2 : 0;
+}
+
+function bonusMiddleCat(cat: number): number {
+  return cat === 6 ? 1 : cat === 7 ? 7 : cat >= 8 ? 9 : 0;
+}
+
+function bonusBackCat(cat: number): number {
+  return cat === 7 ? 3 : cat >= 8 ? 4 : 0;
+}
+
+function fastCompareEncoded(a: EncodedArrangement, b: EncodedArrangement): RowComparison {
+  const fWin: -1 | 0 | 1 = a.fScore > b.fScore ? 1 : a.fScore < b.fScore ? -1 : 0;
+  const mWin: -1 | 0 | 1 = a.mScore > b.mScore ? 1 : a.mScore < b.mScore ? -1 : 0;
+  const bWin: -1 | 0 | 1 = a.bScore > b.bScore ? 1 : a.bScore < b.bScore ? -1 : 0;
+
+  let pts = 0;
+  if (fWin === 1) pts += 1 + bonusFrontCat(a.fCat);
+  else if (fWin === -1) pts -= 1 + bonusFrontCat(b.fCat);
+
+  if (mWin === 1) pts += 1 + bonusMiddleCat(a.mCat);
+  else if (mWin === -1) pts -= 1 + bonusMiddleCat(b.mCat);
+
+  if (bWin === 1) pts += 1 + bonusBackCat(a.bCat);
+  else if (bWin === -1) pts -= 1 + bonusBackCat(b.bCat);
+
+  const isScoop =
+    (fWin === 1 && mWin === 1 && bWin === 1) ||
+    (fWin === -1 && mWin === -1 && bWin === -1);
+
+  if (isScoop) pts *= 2;
+
+  return {
+    frontWin: fWin,
+    middleWin: mWin,
+    backWin: bWin,
+    pointsDelta: pts,
+    isScoop,
+  };
+}
+
+function encodeValidArrangement(arr: CapsaArrangement): EncodedArrangement | null {
+  const val = validateArrangement(arr);
+  if (!val.isValid) return null;
+  const front = sortCardsDesc(arr.front);
+  const middle = sortCardsDesc(arr.middle);
+  const back = sortCardsDesc(arr.back);
+  const fCat = val.frontEval.category;
+  const mCat = val.middleEval.category;
+  const bCat = val.backEval.category;
+  const heuristic =
+    (fCat === 3 ? 2.2 : fCat === 1 ? 0.5 : 0) +
+    (mCat === 6 ? 1.2 : mCat >= 7 ? 4.5 : 0) +
+    (bCat >= 7 ? 3.5 : 0) +
+    fCat * 1.4 +
+    mCat * 1.3 +
+    bCat * 1.15;
+
+  return {
+    front,
+    middle,
+    back,
+    fScore: val.frontEval.score,
+    mScore: val.middleEval.score,
+    bScore: val.backEval.score,
+    fCat,
+    mCat,
+    bCat,
+    heuristic,
+    weight: 1.5,
+    sig: `${front.join(',')}|${middle.join(',')}|${back.join(',')}`,
+  };
+}
+
+function describePivotChange(apparent: EncodedArrangement, pivot: EncodedArrangement): string {
+  if (apparent.sig === pivot.sig) {
+    return 'Susunan awal / standar';
+  }
+  const bDropped = pivot.bCat < apparent.bCat;
+  const mRose = pivot.mCat > apparent.mCat || (pivot.mCat === apparent.mCat && pivot.mScore > apparent.mScore + 3375);
+  const fRose = pivot.fCat > apparent.fCat || (pivot.fCat === apparent.fCat && pivot.fScore > apparent.fScore + 50625);
+  const mDropped = pivot.mCat < apparent.mCat;
+
+  if (bDropped && mRose && fRose) {
+    return `Pecah ${getCardCategoryName(apparent.bCat)} → Perkuat Tengah (${getCardCategoryName(pivot.mCat)}) & Atas (${getCardCategoryName(pivot.fCat)})`;
+  }
+  if (bDropped && mRose) {
+    return `Pecah ${getCardCategoryName(apparent.bCat)} → Perkuat Tengah (${getCardCategoryName(pivot.mCat)})`;
+  }
+  if (bDropped && fRose) {
+    return `Pecah ${getCardCategoryName(apparent.bCat)} → Serang Atas (${getCardCategoryName(pivot.fCat)})`;
+  }
+  if (mDropped && fRose) {
+    return `Pecah ${getCardCategoryName(apparent.mCat)} → Serang Atas (${getCardCategoryName(pivot.fCat)})`;
+  }
+  if (fRose && !bDropped) {
+    return `Geser naik kekuatan Atas (${getCardCategoryName(pivot.fCat)})`;
+  }
+  if (mRose && !bDropped) {
+    return `Geser naik kekuatan Tengah (${getCardCategoryName(pivot.mCat)})`;
+  }
+  return `Ubah kombinasi jadi ${getCardCategoryName(pivot.fCat)} / ${getCardCategoryName(pivot.mCat)} / ${getCardCategoryName(pivot.bCat)}`;
+}
+
+/**
+ * Generates a rich, strategically diverse set of valid 3-5-5 arrangements from 13 cards.
+ * Captures:
+ * - Natural top lines (highest Capsa heuristic)
+ * - Middle-heavy pivots (breaking Full House/Flush/Quad in Back)
+ * - Front-heavy ambush pivots (putting Pair/Trips in Front)
+ * - Balanced anti-sweep lines
+ * - One best representative per unique (fCat, mCat, bCat) structural archetype
+ */
+export function collectDiverseArrangements(
+  cardIds: string[],
+  maxTotal = 56,
+): EncodedArrangement[] {
+  if (cardIds.length !== 13) return [];
+
+  const parsed = cardIds.map(parseCard);
+  const ranks = parsed.map((c) => c.rank);
+  const suits = parsed.map((c) => SUIT_VALUE[c.suit]);
+
+  interface RawCand {
+    bIdx: [number, number, number, number, number];
+    mIdx: [number, number, number, number, number];
+    fIdx: [number, number, number];
+    bScore: number;
+    mScore: number;
+    fScore: number;
+    bCat: number;
+    mCat: number;
+    fCat: number;
+    heuristic: number;
+    midBias: number;
+    frontBias: number;
+    balBias: number;
+    catKey: string;
+    rankKey: string;
+  }
+
+  const pushTop = (arr: RawCand[], cand: RawCand, key: 'heuristic' | 'midBias' | 'frontBias' | 'balBias', limit: number) => {
+    if (arr.length >= limit && cand[key] <= arr[arr.length - 1][key]) return;
+    if (arr.some((x) => x.rankKey === cand.rankKey)) return;
+    arr.push(cand);
+    arr.sort((a, b) => b[key] - a[key]);
+    if (arr.length > limit) arr.pop();
+  };
+
+  const topNatural: RawCand[] = [];
+  const topMid: RawCand[] = [];
+  const topFront: RawCand[] = [];
+  const topBalanced: RawCand[] = [];
+  const byCategoryBucket = new Map<string, RawCand>();
+
+  const rem8 = new Array<number>(8);
+  const front3 = new Array<number>(3);
+
+  for (let b0 = 0; b0 <= 8; b0++) {
+    for (let b1 = b0 + 1; b1 <= 9; b1++) {
+      for (let b2 = b1 + 1; b2 <= 10; b2++) {
+        for (let b3 = b2 + 1; b3 <= 11; b3++) {
+          for (let b4 = b3 + 1; b4 <= 12; b4++) {
+            const bScore = evaluate5CardScore(
+              [ranks[b0], ranks[b1], ranks[b2], ranks[b3], ranks[b4]],
+              [suits[b0], suits[b1], suits[b2], suits[b3], suits[b4]],
+            );
+
+            let ri = 0;
+            for (let idx = 0; idx < 13; idx++) {
+              if (idx !== b0 && idx !== b1 && idx !== b2 && idx !== b3 && idx !== b4) {
+                rem8[ri++] = idx;
+              }
+            }
+
+            const bCat = Math.floor(bScore / 759375);
+
+            for (let m0 = 0; m0 <= 3; m0++) {
+              for (let m1 = m0 + 1; m1 <= 4; m1++) {
+                for (let m2 = m1 + 1; m2 <= 5; m2++) {
+                  for (let m3 = m2 + 1; m3 <= 6; m3++) {
+                    for (let m4 = m3 + 1; m4 <= 7; m4++) {
+                      const i0 = rem8[m0];
+                      const i1 = rem8[m1];
+                      const i2 = rem8[m2];
+                      const i3 = rem8[m3];
+                      const i4 = rem8[m4];
+
+                      const mScore = evaluate5CardScore(
+                        [ranks[i0], ranks[i1], ranks[i2], ranks[i3], ranks[i4]],
+                        [suits[i0], suits[i1], suits[i2], suits[i3], suits[i4]],
+                      );
+                      if (bScore < mScore) continue;
+
+                      let fi = 0;
+                      for (let j = 0; j < 8; j++) {
+                        if (j !== m0 && j !== m1 && j !== m2 && j !== m3 && j !== m4) {
+                          front3[fi++] = rem8[j];
+                        }
+                      }
+
+                      const f0 = front3[0];
+                      const f1 = front3[1];
+                      const f2 = front3[2];
+                      const fScore = evaluate3CardScore(ranks[f0], ranks[f1], ranks[f2]);
+                      if (mScore < fScore) continue;
+
+                      const mCat = Math.floor(mScore / 759375);
+                      const fCat = Math.floor(fScore / 759375);
+
+                      let bonus = 0;
+                      if (fCat === 3) bonus += 2.2;
+                      else if (fCat === 1) bonus += 0.4 + (ranks[f0] + ranks[f1] + ranks[f2]) * 0.01;
+                      if (mCat === 6) bonus += 1.2;
+                      if (mCat >= 7) bonus += 4.5;
+                      if (bCat >= 7) bonus += 3.5;
+
+                      const fNorm = fScore / 759375;
+                      const mNorm = mScore / 759375;
+                      const bNorm = bScore / 759375;
+
+                      const heuristic =
+                        bonus + fCat * 1.4 + mCat * 1.3 + bCat * 1.15 + fNorm * 0.35 + mNorm * 0.35 + bNorm * 0.3;
+                      const midBias =
+                        mNorm * 2.25 + fNorm * 0.9 + bNorm * 0.55 + (mCat >= 5 ? 0.6 : 0);
+                      const frontBias =
+                        fNorm * 3.1 + mNorm * 0.95 + bNorm * 0.45 + (fCat === 3 ? 2.5 : fCat === 1 ? 0.8 : 0);
+                      const balBias =
+                        Math.min(fNorm * 2.6, mNorm * 1.1, bNorm * 0.9) + fNorm * 0.9 + mNorm * 0.9 + bNorm * 0.65;
+
+                      const catKey = `${fCat}|${mCat}|${bCat}`;
+                      const rankKey = `${fCat}-${Math.floor((fScore % 759375) / 50625)}-${Math.floor((fScore % 50625) / 3375)}|${mCat}-${Math.floor((mScore % 759375) / 50625)}|${bCat}-${Math.floor((bScore % 759375) / 50625)}`;
+
+                      const cand: RawCand = {
+                        bIdx: [b0, b1, b2, b3, b4],
+                        mIdx: [i0, i1, i2, i3, i4],
+                        fIdx: [f0, f1, f2],
+                        bScore,
+                        mScore,
+                        fScore,
+                        bCat,
+                        mCat,
+                        fCat,
+                        heuristic,
+                        midBias,
+                        frontBias,
+                        balBias,
+                        catKey,
+                        rankKey,
+                      };
+
+                      const prevBucket = byCategoryBucket.get(catKey);
+                      if (!prevBucket || heuristic > prevBucket.heuristic) {
+                        byCategoryBucket.set(catKey, cand);
+                      }
+
+                      if (topNatural.length < 18 || heuristic > topNatural[topNatural.length - 1].heuristic) {
+                        pushTop(topNatural, cand, 'heuristic', 18);
+                      }
+                      if (topMid.length < 12 || midBias > topMid[topMid.length - 1].midBias) {
+                        pushTop(topMid, cand, 'midBias', 12);
+                      }
+                      if (topFront.length < 12 || frontBias > topFront[topFront.length - 1].frontBias) {
+                        pushTop(topFront, cand, 'frontBias', 12);
+                      }
+                      if (topBalanced.length < 12 || balBias > topBalanced[topBalanced.length - 1].balBias) {
+                        pushTop(topBalanced, cand, 'balBias', 12);
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Merge all strategic buckets into a deduplicated encoded portfolio
+  const merged = new Map<string, EncodedArrangement>();
+  const addRaw = (raw: RawCand, weight: number) => {
+    const existing = merged.get(raw.rankKey);
+    if (existing) {
+      existing.weight = Math.max(existing.weight, weight);
+      return;
+    }
+    const front = sortCardsDesc(raw.fIdx.map((i) => cardIds[i]));
+    const middle = sortCardsDesc(raw.mIdx.map((i) => cardIds[i]));
+    const back = sortCardsDesc(raw.bIdx.map((i) => cardIds[i]));
+    merged.set(raw.rankKey, {
+      front,
+      middle,
+      back,
+      fScore: raw.fScore,
+      mScore: raw.mScore,
+      bScore: raw.bScore,
+      fCat: raw.fCat,
+      mCat: raw.mCat,
+      bCat: raw.bCat,
+      heuristic: raw.heuristic,
+      weight,
+      sig: `${front.join(',')}|${middle.join(',')}|${back.join(',')}`,
+    });
+  };
+
+  topNatural.forEach((c, idx) => addRaw(c, idx === 0 ? 2.4 : idx < 4 ? 1.8 : 1.3));
+  topMid.forEach((c) => addRaw(c, 1.35));
+  topFront.forEach((c) => addRaw(c, 1.35));
+  topBalanced.forEach((c) => addRaw(c, 1.4));
+  // Ensure every unique (fCat, mCat, bCat) structural archetype is included
+  [...byCategoryBucket.values()]
+    .sort((a, b) => b.heuristic - a.heuristic)
+    .forEach((c) => addRaw(c, 1.0));
+
+  const out = [...merged.values()].sort((a, b) => b.weight * 3 + b.heuristic - (a.weight * 3 + a.heuristic));
+  return out.slice(0, maxTotal);
+}
+
+interface PreparedOpponent {
+  seat: number;
+  name: string;
+  apparent: EncodedArrangement;
+  variations: EncodedArrangement[];
+}
+
+function prepareOpponent(opp: OpponentHandInput): PreparedOpponent | null {
+  if (opp.cards.length !== 13) return null;
+  const variations = collectDiverseArrangements(opp.cards, 48);
+  if (variations.length === 0) return null;
+
+  let apparent: EncodedArrangement | null = null;
+  if (opp.apparentArrangement) {
+    apparent = encodeValidArrangement(opp.apparentArrangement);
+  }
+  if (!apparent) {
+    // Highest heuristic line is the natural "apparent" arrangement A
+    apparent = [...variations].sort((a, b) => b.heuristic - a.heuristic)[0];
+  } else if (!variations.some((v) => v.sig === apparent!.sig)) {
+    variations.unshift(apparent);
+  }
+
+  return {
+    seat: opp.seat,
+    name: opp.name,
+    apparent,
+    variations,
+  };
+}
+
+function scoreEncodedAgainstPreparedOpponents(
+  mine: EncodedArrangement,
+  preparedOpps: PreparedOpponent[],
+): EvaluatedAgainstOpponents {
+  let worstScore = 0;
+  let avgScore = 0;
+  let apparentScore = 0;
+  let bustCount = 0;
+  let scoopWinCount = 0;
+  let drawCount = 0;
+  let rowDrawCount = 0;
+  let nonLossCount = 0;
+  let totalVariations = 0;
+  let allApparentScooped = preparedOpps.length > 0;
+  let allVariationsScooped = preparedOpps.length > 0;
+
+  const perOpponent: OpponentThreatDetail[] = [];
+
+  for (const opp of preparedOpps) {
+    const appRes = fastCompareEncoded(mine, opp.apparent);
+    apparentScore += appRes.pointsDelta;
+    if (!(appRes.isScoop && appRes.pointsDelta > 0)) {
+      allApparentScooped = false;
+    }
+
+    let oppWorstRes: RowComparison = appRes;
+    let oppWorstVar: EncodedArrangement = opp.apparent;
+    let oppBusts = 0;
+    let wSum = 0;
+    let wTotal = 0;
+
+    for (const v of opp.variations) {
+      const res = fastCompareEncoded(mine, v);
+      wSum += res.pointsDelta * v.weight;
+      wTotal += v.weight;
+
+      if (res.isScoop && res.pointsDelta < 0) {
+        oppBusts++;
+      }
+      if (res.isScoop && res.pointsDelta > 0) {
+        scoopWinCount++;
+      } else {
+        allVariationsScooped = false;
+      }
+      if (res.pointsDelta === 0) {
+        drawCount++;
+      }
+      if (res.pointsDelta >= 0) {
+        nonLossCount++;
+      }
+      if (res.frontWin === 0) rowDrawCount++;
+      if (res.middleWin === 0) rowDrawCount++;
+      if (res.backWin === 0) rowDrawCount++;
+
+      if (res.pointsDelta < oppWorstRes.pointsDelta) {
+        oppWorstRes = res;
+        oppWorstVar = v;
+      }
+    }
+
+    const oppAvg = wTotal > 0 ? wSum / wTotal : appRes.pointsDelta;
+    const oppVarCount = opp.variations.length;
+    const oppBustPct = oppVarCount > 0 ? Math.round((oppBusts / oppVarCount) * 100) : 0;
+
+    worstScore += oppWorstRes.pointsDelta;
+    avgScore += oppAvg;
+    bustCount += oppBusts;
+    totalVariations += oppVarCount;
+
+    const appLabels = {
+      front: evaluateHand(opp.apparent.front).label,
+      middle: evaluateHand(opp.apparent.middle).label,
+      back: evaluateHand(opp.apparent.back).label,
+    };
+    const worstLabels = {
+      front: evaluateHand(oppWorstVar.front).label,
+      middle: evaluateHand(oppWorstVar.middle).label,
+      back: evaluateHand(oppWorstVar.back).label,
+    };
+
+    const appWasBust = appRes.isScoop && appRes.pointsDelta < 0;
+    const worstWasBust = oppWorstRes.isScoop && oppWorstRes.pointsDelta < 0;
+
+    perOpponent.push({
+      seat: opp.seat,
+      name: opp.name,
+      apparentArrangement: {
+        front: opp.apparent.front,
+        middle: opp.apparent.middle,
+        back: opp.apparent.back,
+      },
+      apparentLabels: appLabels,
+      apparentResult: appRes,
+      worstPivotArrangement: {
+        front: oppWorstVar.front,
+        middle: oppWorstVar.middle,
+        back: oppWorstVar.back,
+      },
+      worstPivotLabels: worstLabels,
+      worstPivotResult: oppWorstRes,
+      pivotReason: describePivotChange(opp.apparent, oppWorstVar),
+      canSwitchAndBust: !appWasBust && worstWasBust,
+      bustCount: oppBusts,
+      totalVariations: oppVarCount,
+      bustRatePct: oppBustPct,
+      avgScore: Number(oppAvg.toFixed(1)),
+    });
+  }
+
+  // Worst primary threat = opponent with worst worstPivotResult
+  const sortedThreats = [...perOpponent].sort(
+    (a, b) => a.worstPivotResult.pointsDelta - b.worstPivotResult.pointsDelta,
+  );
+
+  return {
+    arrangement: {
+      front: mine.front,
+      middle: mine.middle,
+      back: mine.back,
+    },
+    frontEval: evaluateHand(mine.front),
+    middleEval: evaluateHand(mine.middle),
+    backEval: evaluateHand(mine.back),
+    worstScore,
+    avgScore: Number(avgScore.toFixed(1)),
+    apparentScore,
+    bustCount,
+    scoopWinCount,
+    scoopWinRatePct: totalVariations > 0 ? Math.round((scoopWinCount / totalVariations) * 100) : 0,
+    isGuaranteedRajaKeliling: allVariationsScooped,
+    isApparentRajaKeliling: allApparentScooped,
+    drawCount,
+    rowDrawCount,
+    nonLossCount,
+    nonLossRatePct: totalVariations > 0 ? Math.round((nonLossCount / totalVariations) * 100) : 0,
+    totalVariations,
+    bustRatePct: totalVariations > 0 ? Math.round((bustCount / totalVariations) * 100) : 0,
+    perOpponent,
+    primaryThreat: sortedThreats[0] ?? null,
+  };
+}
+
+/**
+ * Live-evaluates ANY valid arrangement (including manual swaps) against all
+ * possible valid opponent rearrangements (pivots).
+ */
+export function evaluateArrangementAgainstOpponents(
+  myArrangement: CapsaArrangement,
+  opponents: OpponentHandInput[],
+): EvaluatedAgainstOpponents | null {
+  const mine = encodeValidArrangement(myArrangement);
+  if (!mine) return null;
+  const preparedOpps = opponents
+    .map(prepareOpponent)
+    .filter((o): o is PreparedOpponent => o !== null);
+  if (preparedOpps.length === 0) return null;
+  return scoreEncodedAgainstPreparedOpponents(mine, preparedOpps);
+}
+
+/**
+ * Computes robust 3-mode Capsa Susun arrangements against one or more opponents,
+ * defending specifically against opponents who rearrange their cards (e.g., breaking
+ * Full House / Flush) right before locking to sweep/bust us.
+ */
+export function solveAntiBustAgainstOpponents(
+  myCards: string[],
+  opponents: OpponentHandInput[],
+): AntiBustAnalysis | null {
+  if (myCards.length !== 13) return null;
+  const preparedOpps = opponents
+    .map(prepareOpponent)
+    .filter((o): o is PreparedOpponent => o !== null);
+  if (preparedOpps.length === 0) return null;
+
+  const myCandidates = collectDiverseArrangements(myCards, 64);
+  if (myCandidates.length === 0) return null;
+
+  const evaluated = myCandidates.map((cand) => ({
+    cand,
+    eval: scoreEncodedAgainstPreparedOpponents(cand, preparedOpps),
+  }));
+
+  // Mode 1: Anti-Tembus (Minimax) — strictly fewest bustCount first (never take avoidable bust),
+  // then maximize worstScore, then avgScore
+  const antiBustBest = [...evaluated].sort((a, b) => {
+    if (a.eval.bustCount !== b.eval.bustCount) return a.eval.bustCount - b.eval.bustCount;
+    if (b.eval.worstScore !== a.eval.worstScore) return b.eval.worstScore - a.eval.worstScore;
+    if (b.eval.avgScore !== a.eval.avgScore) return b.eval.avgScore - a.eval.avgScore;
+    if (b.eval.apparentScore !== a.eval.apparentScore) return b.eval.apparentScore - a.eval.apparentScore;
+    return b.cand.heuristic - a.cand.heuristic;
+  })[0].eval;
+
+  // Mode 2: Susun Seri (Tahan Imbang) — maximize non-loss & exact draw/row-tie outcomes
+  // while strictly avoiding bust/sweep when facing opponent pivots
+  const drawSafeBest = [...evaluated].sort((a, b) => {
+    if (a.eval.bustCount !== b.eval.bustCount) return a.eval.bustCount - b.eval.bustCount;
+    if (b.eval.nonLossCount !== a.eval.nonLossCount) return b.eval.nonLossCount - a.eval.nonLossCount;
+    if (b.eval.drawCount !== a.eval.drawCount) return b.eval.drawCount - a.eval.drawCount;
+    if (b.eval.rowDrawCount !== a.eval.rowDrawCount) return b.eval.rowDrawCount - a.eval.rowDrawCount;
+    if (b.eval.worstScore !== a.eval.worstScore) return b.eval.worstScore - a.eval.worstScore;
+    return b.eval.avgScore - a.eval.avgScore;
+  })[0].eval;
+
+  // Mode 3: Seimbang (Pro) — balanced EV + strong minimax floor + low bust penalty
+  const balancedScore = (e: EvaluatedAgainstOpponents) =>
+    e.avgScore * 0.55 + e.worstScore * 0.35 + e.apparentScore * 0.1 - e.bustRatePct * 0.12;
+  const balancedBest = [...evaluated].sort((a, b) => {
+    const diff = balancedScore(b.eval) - balancedScore(a.eval);
+    if (Math.abs(diff) > 0.01) return diff;
+    return a.eval.bustCount - b.eval.bustCount;
+  })[0].eval;
+
+  // Mode 4: Agresif (Lawan Susunan Awal) — optimizes directly against opponent's apparent line A
+  // Often exposes the exact "trap" when opponent breaks Full House / Flush into B!
+  const aggressiveBest = [...evaluated].sort((a, b) => {
+    const diff =
+      b.eval.apparentScore * 0.75 + b.eval.avgScore * 0.25 -
+      (a.eval.apparentScore * 0.75 + a.eval.avgScore * 0.25);
+    if (Math.abs(diff) > 0.01) return diff;
+    return b.cand.heuristic - a.cand.heuristic;
+  })[0].eval;
+
+  const antiBustRec: AntiBustRecommendation = {
+    ...antiBustBest,
+    mode: 'anti_bust',
+    title: 'Anti-Tembus (Aman)',
+    shortTitle: 'Anti-Tembus',
+    description:
+      'Paling tahan banting jika musuh pindah kartu di akhir (pecah Full House/Flush). Minim risiko kesapu 3 baris.',
+  };
+
+  const drawSafeRec: AntiBustRecommendation = {
+    ...drawSafeBest,
+    mode: 'draw_safe',
+    title: 'Susun Seri (Imbang)',
+    shortTitle: 'Susun Seri',
+    description:
+      'Mengejar hasil seri/imbang (0 poin) atau tidak kalah terhadap variasi pindah kartu musuh.',
+  };
+
+  const balancedRec: AntiBustRecommendation = {
+    ...balancedBest,
+    mode: 'balanced',
+    title: 'Seimbang (Pro)',
+    shortTitle: 'Seimbang',
+    description:
+      'Menjaga skor rata-rata tinggi terhadap semua variasi susunan musuh sambil tetap menekan risiko tembus.',
+  };
+
+  const aggressiveRec: AntiBustRecommendation = {
+    ...aggressiveBest,
+    mode: 'aggressive',
+    title: 'Agresif (Tebak Awal)',
+    shortTitle: 'Agresif',
+    description:
+      'Fokus mengalahkan susunan musuh yang kelihatan sekarang saja. Hati-hati jika musuh sempat berubah sebelum kunci!',
+  };
+
+  // Check if ANY arrangement qualifies as Raja Keliling (guaranteed pivot-proof sweep OR apparent sweep)
+  const rajaCandidates = evaluated
+    .filter((x) => x.eval.isGuaranteedRajaKeliling || x.eval.isApparentRajaKeliling)
+    .sort((a, b) => {
+      if (a.eval.isGuaranteedRajaKeliling !== b.eval.isGuaranteedRajaKeliling) {
+        return a.eval.isGuaranteedRajaKeliling ? -1 : 1;
+      }
+      if (a.eval.bustCount !== b.eval.bustCount) return a.eval.bustCount - b.eval.bustCount;
+      if (b.eval.scoopWinCount !== a.eval.scoopWinCount) return b.eval.scoopWinCount - a.eval.scoopWinCount;
+      if (b.eval.worstScore !== a.eval.worstScore) return b.eval.worstScore - a.eval.worstScore;
+      return b.eval.avgScore - a.eval.avgScore;
+    });
+
+  const rajaKelilingRec: AntiBustRecommendation | null = rajaCandidates[0]
+    ? {
+        ...rajaCandidates[0].eval,
+        mode: 'raja_keliling',
+        title: rajaCandidates[0].eval.isGuaranteedRajaKeliling
+          ? 'Raja Keliling Pasti'
+          : 'Peluang Raja Keliling',
+        shortTitle: rajaCandidates[0].eval.isGuaranteedRajaKeliling
+          ? 'Raja Pasti'
+          : 'Raja Keliling',
+        description: rajaCandidates[0].eval.isGuaranteedRajaKeliling
+          ? 'Menyapu semua 3 baris lawan bahkan jika musuh memindah-mindah kartunya!'
+          : 'Menyapu susunan awal lawan, cek juga variasi pindah kartu musuh sebelum kunci.',
+      }
+    : null;
+
+  const aggressiveIsTrap =
+    aggressiveBest.bustCount > antiBustBest.bustCount ||
+    Boolean(aggressiveBest.primaryThreat?.canSwitchAndBust);
+
+  let warningSummary: string;
+  if (rajaKelilingRec?.isGuaranteedRajaKeliling) {
+    warningSummary = `Raja Keliling Pasti! Susunan ini menyapu 3 baris pada SEMUA ${rajaKelilingRec.totalVariations} variasi pindah kartu musuh (tidak bisa dibalikkan).`;
+  } else if (antiBustBest.bustCount === 0 && aggressiveBest.bustCount > 0) {
+    warningSummary = `Jebakan terdeteksi! Mode Agresif rawan kena tembus (${aggressiveBest.bustCount} variasi). Mode Anti-Tembus kebal tembus (0/${antiBustBest.totalVariations}), dan Susun Seri tahan tidak kalah ${drawSafeBest.nonLossRatePct}%.`;
+  } else if (antiBustBest.bustCount < aggressiveBest.bustCount) {
+    warningSummary = `Mode Anti-Tembus memangkas risiko tembus dari ${aggressiveBest.bustCount}/${aggressiveBest.totalVariations} menjadi ${antiBustBest.bustCount}/${antiBustBest.totalVariations} variasi. Mode Susun Seri punya peluang seri/imbang ${drawSafeBest.nonLossRatePct}%.`;
+  } else if (antiBustBest.bustCount === 0) {
+    warningSummary = `Aman! Dari ${antiBustBest.totalVariations} variasi pindah kartu musuh, tidak ada yang bisa menyapu Anda (Susun Seri: ${drawSafeBest.drawCount} variasi seri pas, ${drawSafeBest.nonLossRatePct}% tidak kalah).`;
+  } else {
+    warningSummary = `Tidak ada susunan bebas tembus (terpaksa rawan ${antiBustBest.bustCount}/${antiBustBest.totalVariations} variasi musuh). Anti-Tembus sudah memilih risiko tembus terkecil.`;
+  }
+
+  return {
+    rajaKeliling: rajaKelilingRec,
+    antiBust: antiBustRec,
+    drawSafe: drawSafeRec,
+    balanced: balancedRec,
+    aggressive: aggressiveRec,
+    recommendations: [antiBustRec, drawSafeRec, balancedRec, aggressiveRec],
+    totalOpponentVariations: antiBustBest.totalVariations,
+    warningSummary,
+    aggressiveIsTrap,
+    bustReducedFrom: aggressiveBest.bustCount,
+    bustReducedTo: antiBustBest.bustCount,
+  };
+}
+
+export interface RajaKelilingResult {
+  seat: number;
+  name: string;
+  guaranteed: boolean;
+  bustCount: number;
+  scoopWinCount: number;
+  totalVariations: number;
+  arrangement: CapsaArrangement;
+}
+
+/**
+ * Checks whether any Beta seat (P1-P3) can become Raja Keliling (scoop all other seats
+ * on all 3 rows). Prioritizes a guaranteed pivot-proof sweep first (tahan pindah kartu musuh).
+ */
+export function findRajaKelilingSeat(
+  seats: Array<{
+    seat: number;
+    name: string;
+    cards: string[];
+    arrangement: CapsaArrangement | null;
+  }>,
+): RajaKelilingResult | null {
+  const ready = seats.filter((s) => s.cards.length === 13);
+  if (ready.length < 2) return null;
+
+  const candidates: RajaKelilingResult[] = [];
+  for (const candidate of ready) {
+    if (candidate.seat === 4) continue; // Focus Raja Keliling promotion on our players P1-P3
+    const opps: OpponentHandInput[] = ready
+      .filter((o) => o.seat !== candidate.seat)
+      .map((o) => ({
+        seat: o.seat,
+        name: o.name,
+        cards: o.cards,
+        apparentArrangement: o.arrangement,
+      }));
+    const analysis = solveAntiBustAgainstOpponents(candidate.cards, opps);
+    if (analysis?.rajaKeliling) {
+      candidates.push({
+        seat: candidate.seat,
+        name: candidate.name,
+        guaranteed: analysis.rajaKeliling.isGuaranteedRajaKeliling,
+        bustCount: analysis.rajaKeliling.bustCount,
+        scoopWinCount: analysis.rajaKeliling.scoopWinCount,
+        totalVariations: analysis.rajaKeliling.totalVariations,
+        arrangement: analysis.rajaKeliling.arrangement,
+      });
+    }
+  }
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => {
+    if (a.guaranteed !== b.guaranteed) return a.guaranteed ? -1 : 1;
+    if (a.bustCount !== b.bustCount) return a.bustCount - b.bustCount;
+    return b.scoopWinCount - a.scoopWinCount;
+  });
+  return candidates[0];
+}
+
+

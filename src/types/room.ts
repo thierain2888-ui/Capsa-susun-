@@ -19,6 +19,8 @@ export interface SeatState {
 export interface RoomState {
   roomCode: string;
   tableName: string;
+  shareOpponent: boolean;
+  roundTimerEndsAt: number | null;
   seats: [SeatState, SeatState, SeatState, SeatState];
   updatedAt: number;
 }
@@ -26,6 +28,8 @@ export interface RoomState {
 export type ClientWsMessage =
   | { type: 'room:join'; roomCode: string; seat: SeatNumber | null }
   | { type: 'room:update_meta'; roomCode: string; tableName: string }
+  | { type: 'room:set_share_opponent'; roomCode: string; enabled: boolean }
+  | { type: 'room:set_timer'; roomCode: string; action: 'start' | 'stop' }
   | { type: 'seat:update_name'; roomCode: string; seat: SeatNumber; name: string }
   | { type: 'seat:toggle_card'; roomCode: string; seat: SeatNumber; card: string }
   | { type: 'seat:set_cards'; roomCode: string; seat: SeatNumber; cards: string[] }

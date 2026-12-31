@@ -18,6 +18,8 @@ function buildFallbackRoom(roomCode: string): RoomState {
   return {
     roomCode,
     tableName: 'Beta39',
+    shareOpponent: true,
+    roundTimerEndsAt: null,
     seats: [
       { seat: 1, name: 'P1', cards: [], arrangement: null, isReady: false, activeDevices: 0, updatedAt: 0 },
       { seat: 2, name: 'P2', cards: [], arrangement: null, isReady: false, activeDevices: 0, updatedAt: 0 },
@@ -41,6 +43,8 @@ export default function App() {
     errorMsg,
     refreshRoom,
     updateTableName,
+    setShareOpponent,
+    setRoundTimer,
     updateSeatName,
     toggleCard,
     setArrangement,
@@ -178,6 +182,8 @@ export default function App() {
             onApplyRoomCode={handleApplyRoomCode}
             onRandomRoomCode={handleRandomRoomCode}
             onUpdateTableName={updateTableName}
+            onSetShareOpponent={setShareOpponent}
+            onSetRoundTimer={setRoundTimer}
             onOpenSeat={handleOpenSeat}
             onToggleCard={toggleCard}
             onClearSeat={clearSeat}
@@ -185,6 +191,7 @@ export default function App() {
             onAutoFillSeat={autoFillSeat}
             onApplyTableScan={applyTableScan}
             onRefreshRoom={refreshRoom}
+            onSaveArrangement={setArrangement}
             onResetRound={resetRound}
             onNotify={(msg) => setToast(msg)}
           />

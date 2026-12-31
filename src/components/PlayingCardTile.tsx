@@ -1,5 +1,9 @@
 import { parseCard } from '../lib/capsa.ts';
 
+function getCardImageSrc(cardId: string): string {
+  return `/cards/${cardId}.jpg`;
+}
+
 interface PickerCardButtonProps {
   cardId: string;
   isMine: boolean;
@@ -25,42 +29,37 @@ export function PickerCardButton({
       disabled={isDisabled}
       onClick={() => onToggle(cardId)}
       aria-label={`Kartu ${card.rankLabel} ${card.suitSymbol}${isTakenByOther ? `, dipakai P${takenBySeat}` : isMine ? ', terpilih' : ''}`}
-      className={`relative min-h-[46px] rounded-lg border text-center transition-transform duration-150 active:scale-95 flex flex-col items-center justify-center select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
+      className={`relative w-full aspect-[84/109] rounded-[6px] overflow-hidden bg-white select-none transition-transform duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 ${
         isMine
-          ? 'bg-amber-500 border-amber-300 text-[#090E0C] font-bold shadow-sm shadow-amber-500/25'
+          ? 'ring-[2.5px] ring-emerald-400 -translate-y-0.5 shadow-md shadow-emerald-500/35'
           : isTakenByOther
-            ? 'bg-[#0D1311] border-[#1A2420] text-[#4C5C55] cursor-not-allowed opacity-55'
+            ? 'opacity-35 cursor-not-allowed'
             : disabledMax
-              ? 'bg-[#131C18] border-[#1E2B26] text-[#63746D] cursor-not-allowed opacity-60'
-              : 'bg-[#192420] border-[#293832] hover:border-amber-400/60 hover:bg-[#21302A]'
+              ? 'opacity-50 cursor-not-allowed'
+              : 'shadow-[0_1px_2px_rgba(0,0,0,0.45)] active:scale-95 hover:-translate-y-0.5'
       }`}
     >
-      <span
-        className={`text-sm font-bold leading-none font-mono tabular-nums ${
-          isMine
-            ? 'text-[#090E0C]'
-            : isTakenByOther
-              ? 'text-[#4C5C55]'
-              : card.isRed
-                ? 'text-rose-400'
-                : 'text-slate-100'
-        }`}
-      >
-        {card.rankLabel}
-      </span>
-      <span
-        className={`text-xs leading-none mt-1 ${
-          isMine
-            ? 'text-[#090E0C]/85'
-            : isTakenByOther
-              ? 'text-[#4C5C55]'
-              : card.isRed
-                ? 'text-rose-400'
-                : 'text-slate-300'
-        }`}
-      >
-        {isTakenByOther ? `P${takenBySeat}` : card.suitSymbol}
-      </span>
+      <img
+        src={getCardImageSrc(card.id)}
+        alt={`${card.rankLabel}${card.suitSymbol}`}
+        draggable={false}
+        loading="eager"
+        className="w-full h-full object-cover object-center block pointer-events-none"
+      />
+
+      {isMine && (
+        <span className="absolute top-0.5 right-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full bg-emerald-500 text-[9px] font-black text-[#041C12] shadow">
+          ✓
+        </span>
+      )}
+
+      {isTakenByOther && (
+        <span className="absolute inset-0 flex items-center justify-center bg-black/55">
+          <span className="rounded bg-black/85 px-1.5 py-0.5 text-[10px] font-bold text-amber-300 font-mono">
+            P{takenBySeat}
+          </span>
+        </span>
+      )}
     </button>
   );
 }
@@ -70,45 +69,42 @@ interface PokerCardFaceProps {
   selected?: boolean;
   onClick?: () => void;
   compact?: boolean;
+  fill?: boolean;
 }
 
-export function PokerCardFace({ cardId, selected = false, onClick, compact = false }: PokerCardFaceProps) {
+export function PokerCardFace({
+  cardId,
+  selected = false,
+  onClick,
+  compact = false,
+  fill = false,
+}: PokerCardFaceProps) {
   const card = parseCard(cardId);
   const Tag = onClick ? 'button' : 'div';
+
+  const sizeClass = fill
+    ? 'w-full aspect-[84/109]'
+    : compact
+      ? 'w-[42px] h-[55px]'
+      : 'w-12 h-[62px] sm:w-[54px] sm:h-[70px]';
 
   return (
     <Tag
       {...(onClick ? { type: 'button' as const, onClick } : {})}
       aria-label={`Kartu ${card.rankLabel} ${card.suitSymbol}`}
-      className={`rounded-lg border select-none flex flex-col items-center justify-between transition-transform duration-150 ${
-        compact ? 'w-10 h-14 py-1.5 px-1' : 'w-12 h-[68px] sm:w-13 sm:h-[74px] py-1.5 px-1.5'
-      } ${
+      className={`relative rounded-[5px] bg-white select-none overflow-hidden transition-transform duration-150 ${sizeClass} ${
         selected
-          ? 'bg-amber-100 border-amber-500 ring-2 ring-amber-400 -translate-y-1 shadow-md'
-          : 'bg-[#F8FAFC] border-slate-300 shadow-sm hover:-translate-y-0.5'
+          ? 'ring-2 ring-amber-400 -translate-y-0.5 shadow-md shadow-amber-500/30'
+          : 'shadow-[0_1px_2px_rgba(0,0,0,0.45)] hover:-translate-y-0.5'
       } ${onClick ? 'cursor-pointer active:scale-95 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400' : ''}`}
     >
-      <span
-        className={`font-bold font-mono tabular-nums leading-none self-start ${
-          compact ? 'text-xs' : 'text-sm'
-        } ${card.isRed ? 'text-red-600' : 'text-slate-900'}`}
-      >
-        {card.rankLabel}
-      </span>
-      <span
-        className={`leading-none ${compact ? 'text-base' : 'text-xl'} ${
-          card.isRed ? 'text-red-600' : 'text-slate-900'
-        }`}
-      >
-        {card.suitSymbol}
-      </span>
-      <span
-        className={`font-bold font-mono tabular-nums leading-none self-end rotate-180 ${
-          compact ? 'text-[10px]' : 'text-xs'
-        } ${card.isRed ? 'text-red-600' : 'text-slate-900'}`}
-      >
-        {card.rankLabel}
-      </span>
+      <img
+        src={getCardImageSrc(card.id)}
+        alt={`${card.rankLabel}${card.suitSymbol}`}
+        draggable={false}
+        loading="eager"
+        className="w-full h-full object-cover object-center block pointer-events-none"
+      />
     </Tag>
   );
 }

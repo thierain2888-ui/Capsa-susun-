@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import { scanFullTableFromImage, scanSingleHandFromImage } from './server/scanCards.ts';
+import { registerApkV310Routes } from './server/apkV310Compat.ts';
 import { solveBestCapsa, validateArrangement } from './src/lib/capsa.ts';
 import type {
   CapsaArrangement,
@@ -53,12 +54,33 @@ function createEmptySeat(seat: SeatNumber): SeatState {
   };
 }
 
+const ROUND_DURATION_MS = 45_000;
+
 function createRoom(roomCode: string): RoomState {
   return {
     roomCode,
     tableName: 'Beta39',
+    shareOpponent: true,
+    roundTimerEndsAt: null,
     seats: [createEmptySeat(1), createEmptySeat(2), createEmptySeat(3), createEmptySeat(4)],
     updatedAt: Date.now(),
+  };
+}
+
+function sanitizeRoomForSeat(room: RoomState, seat: SeatNumber | null): RoomState {
+  if (room.shareOpponent || seat === null || seat === 4) {
+    return room;
+  }
+  const p4 = room.seats[3];
+  const hiddenP4: SeatState = {
+    ...p4,
+    cards: [],
+    arrangement: null,
+    isReady: false,
+  };
+  return {
+    ...room,
+    seats: [room.seats[0], room.seats[1], room.seats[2], hiddenP4],
   };
 }
 
@@ -127,11 +149,18 @@ function broadcastRoom(roomCode: string) {
     }
   }
   recomputePresence(roomCode);
-  const payload: ServerWsMessage = { type: 'room:state', room };
-  const serialized = JSON.stringify(payload);
+  const fullSerialized = JSON.stringify({ type: 'room:state', room } satisfies ServerWsMessage);
+  const betaSerialized = room.shareOpponent
+    ? fullSerialized
+    : JSON.stringify({
+        type: 'room:state',
+        room: sanitizeRoomForSeat(room, 1),
+      } satisfies ServerWsMessage);
+
   for (const [ws, meta] of clientMetaMap.entries()) {
     if (ws.readyState === WebSocket.OPEN && meta.roomCode === roomCode) {
-      ws.send(serialized);
+      const isBeta = meta.seat === 1 || meta.seat === 2 || meta.seat === 3;
+      ws.send(isBeta ? betaSerialized : fullSerialized);
     }
   }
 }
@@ -192,10 +221,30 @@ async function startServer() {
     res.json({ ok: true, rooms: rooms.size });
   });
 
+  // Separate v3.10 APK compatibility routes — uses pivot-proof anti-bust solver + Raja Keliling + IDN Flush
+  registerApkV310Routes(app, {
+    getOrCreateRoom,
+    broadcastRoom,
+    normalizeRoomCode,
+    resetRoomState: (room) => {
+      for (const s of room.seats) {
+        s.cards = [];
+        s.arrangement = null;
+        s.isReady = false;
+        s.updatedAt = Date.now();
+      }
+      room.roundTimerEndsAt = null;
+      room.updatedAt = Date.now();
+    },
+  });
+
   app.get('/api/rooms/:code', (req, res) => {
     const room = getOrCreateRoom(req.params.code);
     recomputePresence(room.roomCode);
-    res.json(room);
+    const rawSeat = Number(req.query.seat);
+    const seat: SeatNumber | null =
+      rawSeat === 1 || rawSeat === 2 || rawSeat === 3 || rawSeat === 4 ? rawSeat : null;
+    res.json(sanitizeRoomForSeat(room, seat));
   });
 
   // Direct HTTP push endpoint for external Beta39 APK or shortcuts
@@ -281,7 +330,7 @@ async function startServer() {
         cardCount: cleanCards.length,
         missing: Math.max(0, 13 - cleanCards.length),
         seat: seatState,
-        room,
+        room: sanitizeRoomForSeat(room, seatNum),
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Gagal mengirim data kartu.';
@@ -308,6 +357,7 @@ async function startServer() {
         retryAttempt,
         previousCards,
         platformHint,
+        gamePlatform,
       } = req.body as {
         imageBase64?: string;
         mimeType?: string;
@@ -317,6 +367,7 @@ async function startServer() {
         retryAttempt?: number;
         previousCards?: string[];
         platformHint?: 'auto' | 'pkv' | 'idn';
+        gamePlatform?: 'auto' | 'pkv' | 'idn';
       };
 
       if (!imageBase64 || typeof imageBase64 !== 'string') {
@@ -330,8 +381,9 @@ async function startServer() {
           : 'image/jpeg';
 
       const rawBase64 = imageBase64.includes(',') ? imageBase64.split(',')[1] : imageBase64;
+      const requestedHint = platformHint ?? gamePlatform;
       const safeHint =
-        platformHint === 'pkv' || platformHint === 'idn' ? platformHint : 'auto';
+        requestedHint === 'pkv' || requestedHint === 'idn' ? requestedHint : 'auto';
 
       if (mode === 'table') {
         const result = await scanFullTableFromImage(rawBase64, safeMime, safeHint);
@@ -432,6 +484,24 @@ async function startServer() {
         return;
       }
 
+      if (msg.type === 'room:set_share_opponent') {
+        room.shareOpponent = Boolean(msg.enabled);
+        room.updatedAt = Date.now();
+        broadcastRoom(code);
+        return;
+      }
+
+      if (msg.type === 'room:set_timer') {
+        if (msg.action === 'start') {
+          room.roundTimerEndsAt = Date.now() + ROUND_DURATION_MS;
+        } else {
+          room.roundTimerEndsAt = null;
+        }
+        room.updatedAt = Date.now();
+        broadcastRoom(code);
+        return;
+      }
+
       if (msg.type === 'room:reset_round') {
         for (const s of room.seats) {
           s.cards = [];
@@ -439,6 +509,7 @@ async function startServer() {
           s.isReady = false;
           s.updatedAt = Date.now();
         }
+        room.roundTimerEndsAt = null;
         room.updatedAt = Date.now();
         broadcastRoom(code);
         return;

@@ -33,7 +33,8 @@ export function useRoomSocket(roomCode: string, activeSeat: SeatNumber | null) {
   // Fetch initial room snapshot via REST for instant availability
   useEffect(() => {
     let cancelled = false;
-    fetch(`/api/rooms/${encodeURIComponent(roomCode)}`)
+    const seatQuery = activeSeat ? `?seat=${activeSeat}` : '';
+    fetch(`/api/rooms/${encodeURIComponent(roomCode)}${seatQuery}`)
       .then((res) => (res.ok ? res.json() : null))
       .then((data: RoomState | null) => {
         if (!cancelled && data) {
@@ -47,7 +48,7 @@ export function useRoomSocket(roomCode: string, activeSeat: SeatNumber | null) {
     return () => {
       cancelled = true;
     };
-  }, [roomCode]);
+  }, [roomCode, activeSeat]);
 
   // Persistent WebSocket connection with automatic reconnect
   useEffect(() => {
@@ -211,13 +212,28 @@ export function useRoomSocket(roomCode: string, activeSeat: SeatNumber | null) {
     [roomCode, sendMessage],
   );
 
+  const setShareOpponent = useCallback(
+    (enabled: boolean) => {
+      sendMessage({ type: 'room:set_share_opponent', roomCode, enabled });
+    },
+    [roomCode, sendMessage],
+  );
+
+  const setRoundTimer = useCallback(
+    (action: 'start' | 'stop') => {
+      sendMessage({ type: 'room:set_timer', roomCode, action });
+    },
+    [roomCode, sendMessage],
+  );
+
   const resetRound = useCallback(() => {
     sendMessage({ type: 'room:reset_round', roomCode });
   }, [roomCode, sendMessage]);
 
   const refreshRoom = useCallback(async (): Promise<RoomState | null> => {
     try {
-      const res = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}`);
+      const seatQuery = activeSeat ? `?seat=${activeSeat}` : '';
+      const res = await fetch(`/api/rooms/${encodeURIComponent(roomCode)}${seatQuery}`);
       if (!res.ok) return null;
       const data = (await res.json()) as RoomState;
       setRoom(data);
@@ -235,6 +251,8 @@ export function useRoomSocket(roomCode: string, activeSeat: SeatNumber | null) {
     clearError: () => setErrorMsg(null),
     refreshRoom,
     updateTableName,
+    setShareOpponent,
+    setRoundTimer,
     updateSeatName,
     toggleCard,
     setCards,

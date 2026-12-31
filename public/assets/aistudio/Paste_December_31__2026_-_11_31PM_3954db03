@@ -1,0 +1,1584 @@
+package com.capsa.autoreader
+
+import android.Manifest
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
+import android.app.Activity
+import android.app.Dialog
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.hardware.display.VirtualDisplay
+import android.media.ImageReader
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
+import android.text.InputFilter
+import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.util.Base64
+import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.RadioButton
+import android.widget.RadioGroup
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.latin.TextRecognizerOptions
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var etRoomCode: EditText
+    private lateinit var etServerUrl: EditText
+    private lateinit var rgRole: RadioGroup
+    private lateinit var rbP1: RadioButton
+    private lateinit var rbP2: RadioButton
+    private lateinit var rbP3: RadioButton
+    private lateinit var rbInduk: RadioButton
+    private lateinit var rgPlatform: RadioGroup
+    private lateinit var rbAuto: RadioButton
+    private lateinit var rbPkv: RadioButton
+    private lateinit var rbIdn: RadioButton
+    private lateinit var rgEngine: RadioGroup
+    private lateinit var rbLocal: RadioButton
+    private lateinit var rbServerAi: RadioButton
+    private lateinit var rgTrigger: RadioGroup
+    private lateinit var rbTriggerDisplay: RadioButton
+    private lateinit var rbTriggerAuto: RadioButton
+    private lateinit var rgTableMode: RadioGroup
+    private lateinit var rbModeLawan: RadioButton
+    private lateinit var rbModeSeri: RadioButton
+    private lateinit var cbAutoSusun: CheckBox
+    private lateinit var tvAuthBadge: TextView
+    private lateinit var tvAccBadge: TextView
+    private lateinit var tvStatus: TextView
+    private lateinit var btnStart: Button
+    private lateinit var btnStop: Button
+
+    @Volatile
+    private var activeEngineMode: String = "local"
+    private var overlayPrompted: Boolean = false
+    private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
+
+    private val statusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val msg = intent?.getStringExtra(ScreenScanService.EXTRA_STATUS_MSG) ?: return
+            tvStatus.text = msg
+        }
+    }
+
+    private val notifPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        ensureOverlayThenCapture()
+    }
+
+    private val overlayPermLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        requestScreenCapture()
+    }
+
+    private val cameraPermLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) {
+        openIndukDialog()
+    }
+
+    private val fileChooserLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val uris = WebChromeClient.FileChooserParams.parseResult(result.resultCode, result.data)
+        pendingFileCallback?.onReceiveValue(uris)
+        pendingFileCallback = null
+    }
+
+    private val screenCaptureLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK && result.data != null) {
+            val room = currentRoomCode()
+            val serverUrl = currentServerUrl()
+            val slot = selectedRole()
+            val platform = selectedPlatform()
+            val engine = selectedEngine()
+            val triggerMode = selectedTriggerMode()
+            val tableMode = selectedTableMode()
+            val autoSusun = cbAutoSusun.isChecked
+
+            savePrefs(room, slot, platform, serverUrl, engine, triggerMode, tableMode, autoSusun)
+
+            val svcIntent = Intent(this, ScreenScanService::class.java).apply {
+                action = ScreenScanService.ACTION_START
+                putExtra(ScreenScanService.EXTRA_RESULT_CODE, result.resultCode)
+                putExtra(ScreenScanService.EXTRA_RESULT_DATA, result.data)
+                putExtra(ScreenScanService.EXTRA_ROOM_CODE, room)
+                putExtra(ScreenScanService.EXTRA_SLOT, slot)
+                putExtra(ScreenScanService.EXTRA_PLATFORM, platform)
+                putExtra(ScreenScanService.EXTRA_SERVER_URL, serverUrl)
+                putExtra(ScreenScanService.EXTRA_SCAN_ENGINE, engine)
+                putExtra(ScreenScanService.EXTRA_TRIGGER_MODE, triggerMode)
+                putExtra(ScreenScanService.EXTRA_TABLE_MODE, tableMode)
+                putExtra(ScreenScanService.EXTRA_AUTO_SUSUN, autoSusun)
+            }
+            ContextCompat.startForegroundService(this, svcIntent)
+            val engineLabel = if (engine == "local") "Lokal Cepat" else "AI Server"
+            val trigLabel = if (triggerMode == "display") "Tekan DISPLAY Induk" else "Otomatis"
+            val modeLabel = if (tableMode == "seri") "MODE SERI 0-0-0" else "LAWAN"
+            val autoLabel = if (autoSusun && CapsaAutoTapService.isReady()) "Auto-Susun ON" else "Panel Saja"
+            tvStatus.text = "Aktif ($slot · $room · $modeLabel · $engineLabel · $trigLabel · $autoLabel). Buka IDNPoker / PKV!"
+        } else {
+            Toast.makeText(this, "Izin tangkap layar dibatalkan", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun currentRoomCode(): String =
+        etRoomCode.text.toString().trim().uppercase()
+            .replace(Regex("[^A-Z0-9]"), "").ifEmpty { "5396" }
+
+    private fun currentServerUrl(): String {
+        val raw = etServerUrl.text.toString().trim().trimEnd('/')
+        return if (raw.isEmpty() || raw.contains("ais-dev-") || raw.contains("ais-pre-")) {
+            ScreenScanService.DEFAULT_BASE_URL
+        } else {
+            raw
+        }
+    }
+
+    private fun selectedRole(): String = when (rgRole.checkedRadioButtonId) {
+        rbP2.id -> "p2"
+        rbP3.id -> "p3"
+        rbInduk.id -> "induk"
+        else -> "p1"
+    }
+
+    private fun selectedPlatform(): String = when (rgPlatform.checkedRadioButtonId) {
+        rbPkv.id -> "pkv"
+        rbIdn.id -> "idn"
+        else -> "auto"
+    }
+
+    private fun selectedEngine(): String =
+        if (rgEngine.checkedRadioButtonId == rbServerAi.id) "server" else "local"
+
+    private fun selectedTriggerMode(): String =
+        if (rgTrigger.checkedRadioButtonId == rbTriggerDisplay.id) "display" else "auto"
+
+    private fun selectedTableMode(): String =
+        if (rgTableMode.checkedRadioButtonId == rbModeSeri.id) "seri" else "lawan"
+
+    private fun savePrefs(
+        room: String,
+        role: String,
+        platform: String,
+        serverUrl: String,
+        engine: String,
+        triggerMode: String,
+        tableMode: String,
+        autoSusun: Boolean
+    ) {
+        getSharedPreferences("capsa_prefs", MODE_PRIVATE).edit()
+            .putString("room", room)
+            .putString("slot", role)
+            .putString("platform", platform)
+            .putString("serverUrl", serverUrl)
+            .putString("engine", engine)
+            .putString("triggerMode", triggerMode)
+            .putString("tableMode", tableMode)
+            .putBoolean("autoSusun", autoSusun)
+            .apply()
+    }
+
+    private fun refreshRoleButtons() {
+        val isInduk = rgRole.checkedRadioButtonId == rbInduk.id
+        if (isInduk) {
+            btnStart.text = "3. BUKA DISPLAY INDUK (APK TANPA LIMIT)"
+            btnStop.visibility = View.GONE
+        } else {
+            btnStart.text = "3. MULAI SIAGA SCAN + AUTO-SUSUN"
+            btnStop.visibility = View.VISIBLE
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#0B1310"))
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(24), dp(20), dp(28))
+        }
+        scroll.addView(root)
+
+        fun label(text: String, topMarginDp: Int = 14): TextView = TextView(this).apply {
+            this.text = text
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 14f
+            setTypeface(null, Typeface.BOLD)
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            lp.topMargin = dp(topMarginDp)
+            layoutParams = lp
+        }
+
+        root.addView(TextView(this).apply {
+            text = "Capsa Susun 4 HP (APK)"
+            setTextColor(Color.WHITE)
+            textSize = 21f
+            setTypeface(null, Typeface.BOLD)
+        })
+        root.addView(TextView(this).apply {
+            text = "Baca kartu PKV / IDN langsung di HP — Tanpa Limit & Tanpa Antrean"
+            setTextColor(Color.parseColor("#34D399"))
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+        })
+
+        root.addView(label("Kode Kamar (sama di semua 4 HP):", 16))
+        etRoomCode = EditText(this).apply {
+            setText("5396")
+            hint = "Contoh: 5396"
+            setTextColor(Color.WHITE)
+            setHintTextColor(Color.parseColor("#64748B"))
+            setBackgroundColor(Color.parseColor("#131F1B"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_CHARACTERS
+            filters = arrayOf(InputFilter.LengthFilter(8))
+        }
+        root.addView(etRoomCode)
+
+        root.addView(label("Pilih Peran HP ini:"))
+        rbP1 = RadioButton(this).apply { id = View.generateViewId(); text = "P1"; setTextColor(Color.WHITE) }
+        rbP2 = RadioButton(this).apply { id = View.generateViewId(); text = "P2"; setTextColor(Color.WHITE) }
+        rbP3 = RadioButton(this).apply { id = View.generateViewId(); text = "P3"; setTextColor(Color.WHITE) }
+        rbInduk = RadioButton(this).apply { id = View.generateViewId(); text = "INDUK"; setTextColor(Color.parseColor("#34D399")); setTypeface(null, Typeface.BOLD) }
+        rgRole = RadioGroup(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(rbP1, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(rbP2, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(rbP3, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(rbInduk, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.3f))
+        }
+        root.addView(rgRole)
+
+        root.addView(label("Platform Game:"))
+        rbAuto = RadioButton(this).apply { id = View.generateViewId(); text = "PKV+IDN"; setTextColor(Color.WHITE) }
+        rbPkv = RadioButton(this).apply { id = View.generateViewId(); text = "PKV"; setTextColor(Color.WHITE) }
+        rbIdn = RadioButton(this).apply { id = View.generateViewId(); text = "IDN"; setTextColor(Color.WHITE) }
+        rgPlatform = RadioGroup(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(rbAuto, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(rbPkv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+            addView(rbIdn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        root.addView(rgPlatform)
+
+        root.addView(label("Mesin Pembaca Kartu:"))
+        rbLocal = RadioButton(this).apply { id = View.generateViewId(); text = "Lokal HP (Tanpa Limit · Gratis)"; setTextColor(Color.parseColor("#34D399")); setTypeface(null, Typeface.BOLD) }
+        rbServerAi = RadioButton(this).apply { id = View.generateViewId(); text = "AI Server (Cadangan)"; setTextColor(Color.WHITE) }
+        rgEngine = RadioGroup(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(rbLocal)
+            addView(rbServerAi)
+        }
+        root.addView(rgEngine)
+
+        root.addView(label("Cara Tangkap Kartu (Khusus 13 Kartu Meja):"))
+        rbTriggerAuto = RadioButton(this).apply { id = View.generateViewId(); text = "Otomatis Kilat Saat 13 Kartu Tampil (Anti User-ID)"; setTextColor(Color.parseColor("#34D399")); setTypeface(null, Typeface.BOLD) }
+        rbTriggerDisplay = RadioButton(this).apply { id = View.generateViewId(); text = "Hanya Saat Tekan DISPLAY Induk"; setTextColor(Color.WHITE) }
+        rgTrigger = RadioGroup(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(rbTriggerAuto)
+            addView(rbTriggerDisplay)
+        }
+        root.addView(rgTrigger)
+
+        root.addView(label("Mode Meja (IDNPoker):"))
+        rbModeLawan = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "LAWAN (Normal · Berhenti sblm Konfirmasi)"
+            setTextColor(Color.WHITE)
+        }
+        rbModeSeri = RadioButton(this).apply {
+            id = View.generateViewId()
+            text = "SERI (Tim 0-0-0 · Auto Konfirmasi saat waktu mepet)"
+            setTextColor(Color.parseColor("#C4B5FD"))
+            setTypeface(null, Typeface.BOLD)
+        }
+        rgTableMode = RadioGroup(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(rbModeLawan)
+            addView(rbModeSeri)
+        }
+        root.addView(rgTableMode)
+
+        cbAutoSusun = CheckBox(this).apply {
+            text = "Auto-Susun 13 Kartu (Mode SERI ikut tahan & tekan Konfirmasi)"
+            setTextColor(Color.parseColor("#34D399"))
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            isChecked = true
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            lp.topMargin = dp(10)
+            layoutParams = lp
+        }
+        root.addView(cbAutoSusun)
+
+        root.addView(label("URL Server Sinkron (Sudah otomatis, tidak perlu diubah):"))
+        etServerUrl = EditText(this).apply {
+            setText(ScreenScanService.DEFAULT_BASE_URL)
+            setTextColor(Color.parseColor("#CBD5E1"))
+            textSize = 12f
+            setBackgroundColor(Color.parseColor("#131F1B"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        }
+        root.addView(etServerUrl)
+
+        tvAuthBadge = TextView(this).apply {
+            text = "Sesi Server: Cek..."
+            setTextColor(Color.parseColor("#FBBF24"))
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            lp.topMargin = dp(10)
+            layoutParams = lp
+        }
+        root.addView(tvAuthBadge)
+
+        tvAccBadge = TextView(this).apply {
+            text = "Izin Auto-Susun: Cek..."
+            setTextColor(Color.parseColor("#FB7185"))
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            lp.topMargin = dp(4)
+            layoutParams = lp
+        }
+        root.addView(tvAccBadge)
+
+        val btnLogin = Button(this).apply {
+            text = "1. LOGIN SERVER (WAJIB SEKALI)"
+            setBackgroundColor(Color.parseColor("#F59E0B"))
+            setTextColor(Color.parseColor("#0F172A"))
+            setTypeface(null, Typeface.BOLD)
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
+            lp.topMargin = dp(10)
+            layoutParams = lp
+        }
+        root.addView(btnLogin)
+
+        val btnAccessibility = Button(this).apply {
+            text = "2. AKTIFKAN AUTO-SUSUN (AKSESIBILITAS)"
+            setBackgroundColor(Color.parseColor("#38BDF8"))
+            setTextColor(Color.parseColor("#082F49"))
+            setTypeface(null, Typeface.BOLD)
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
+            lp.topMargin = dp(10)
+            layoutParams = lp
+        }
+        root.addView(btnAccessibility)
+
+        btnStart = Button(this).apply {
+            text = "3. MULAI SIAGA SCAN + AUTO-SUSUN"
+            setBackgroundColor(Color.parseColor("#10B981"))
+            setTextColor(Color.parseColor("#052E16"))
+            setTypeface(null, Typeface.BOLD)
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52))
+            lp.topMargin = dp(10)
+            layoutParams = lp
+        }
+        root.addView(btnStart)
+
+        btnStop = Button(this).apply {
+            text = "BERHENTI"
+            setBackgroundColor(Color.parseColor("#EF4444"))
+            setTextColor(Color.WHITE)
+            setTypeface(null, Typeface.BOLD)
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
+            lp.topMargin = dp(10)
+            layoutParams = lp
+        }
+        root.addView(btnStop)
+
+        tvStatus = TextView(this).apply {
+            text = "Tips Android 13+: Jika izin Aksesibilitas 'Capsa Susun 4HP' abu-abu, buka Info Aplikasi APK ini → titik tiga kanan atas → Izinkan setelan terbatas. Auto-Susun berhenti setelah 13 kartu terpasang agar bisa cek & tekan Konfirmasi sendiri."
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 12.5f
+            setBackgroundColor(Color.parseColor("#131F1B"))
+            setPadding(dp(14), dp(14), dp(14), dp(14))
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            lp.topMargin = dp(16)
+            layoutParams = lp
+        }
+        root.addView(tvStatus)
+
+        setContentView(scroll)
+
+        val prefs = getSharedPreferences("capsa_prefs", MODE_PRIVATE)
+        prefs.getString("room", null)?.let { etRoomCode.setText(it) }
+        val savedServerUrl = prefs.getString("serverUrl", null)?.trim()?.trimEnd('/')
+        if (!savedServerUrl.isNullOrEmpty() && !savedServerUrl.contains("ais-dev-") && !savedServerUrl.contains("ais-pre-")) {
+            etServerUrl.setText(savedServerUrl)
+        } else {
+            etServerUrl.setText(ScreenScanService.DEFAULT_BASE_URL)
+            prefs.edit().putString("serverUrl", ScreenScanService.DEFAULT_BASE_URL).apply()
+        }
+        when (prefs.getString("slot", "p1")) {
+            "p2" -> rgRole.check(rbP2.id)
+            "p3" -> rgRole.check(rbP3.id)
+            "induk" -> rgRole.check(rbInduk.id)
+            else -> rgRole.check(rbP1.id)
+        }
+        when (prefs.getString("platform", "auto")) {
+            "pkv" -> rgPlatform.check(rbPkv.id)
+            "idn" -> rgPlatform.check(rbIdn.id)
+            else -> rgPlatform.check(rbAuto.id)
+        }
+        when (prefs.getString("engine", "local")) {
+            "server" -> rgEngine.check(rbServerAi.id)
+            else -> rgEngine.check(rbLocal.id)
+        }
+        when (prefs.getString("triggerMode", "auto")) {
+            "display" -> rgTrigger.check(rbTriggerDisplay.id)
+            else -> rgTrigger.check(rbTriggerAuto.id)
+        }
+        when (prefs.getString("tableMode", "lawan")) {
+            "seri" -> rgTableMode.check(rbModeSeri.id)
+            else -> rgTableMode.check(rbModeLawan.id)
+        }
+        cbAutoSusun.isChecked = prefs.getBoolean("autoSusun", true)
+        activeEngineMode = selectedEngine()
+
+        rgEngine.setOnCheckedChangeListener { _, _ ->
+            activeEngineMode = selectedEngine()
+        }
+        rgRole.setOnCheckedChangeListener { _, _ -> refreshRoleButtons() }
+        refreshRoleButtons()
+
+        btnLogin.setOnClickListener {
+            openLoginDialog()
+        }
+
+        btnAccessibility.setOnClickListener {
+            try {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                Toast.makeText(this, "Cari 'Capsa Susun 4HP' lalu aktifkan", Toast.LENGTH_LONG).show()
+            } catch (_: Exception) {
+                Toast.makeText(this, "Buka Setelan → Aksesibilitas → Capsa Susun 4HP", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        btnStart.setOnClickListener {
+            val room = currentRoomCode()
+            val role = selectedRole()
+            val platform = selectedPlatform()
+            val serverUrl = currentServerUrl()
+            val engine = selectedEngine()
+            val triggerMode = selectedTriggerMode()
+            val tableMode = selectedTableMode()
+            val autoSusun = cbAutoSusun.isChecked
+            savePrefs(room, role, platform, serverUrl, engine, triggerMode, tableMode, autoSusun)
+
+            if (role == "induk") {
+                if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                    != PackageManager.PERMISSION_GRANTED
+                ) {
+                    cameraPermLauncher.launch(Manifest.permission.CAMERA)
+                } else {
+                    openIndukDialog()
+                }
+                return@setOnClickListener
+            }
+
+            if (autoSusun && !CapsaAutoTapService.isReady()) {
+                Toast.makeText(
+                    this,
+                    "Aktifkan dulu tombol 2 (Aksesibilitas) agar Auto-Susun 13 kartu otomatis berjalan!",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED
+            ) {
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                ensureOverlayThenCapture()
+            }
+        }
+
+        btnStop.setOnClickListener {
+            val stopIntent = Intent(this, ScreenScanService::class.java).apply {
+                action = ScreenScanService.ACTION_STOP
+            }
+            startService(stopIntent)
+            tvStatus.text = "Status: Dihentikan."
+        }
+
+        updateLoginBadge()
+    }
+
+    private fun updateLoginBadge() {
+        val serverUrl = currentServerUrl()
+        val cookie = CookieManager.getInstance().getCookie(serverUrl).orEmpty()
+        val loggedIn = getSharedPreferences("capsa_prefs", MODE_PRIVATE)
+            .getBoolean("serverLoggedIn", false)
+        if (cookie.isNotBlank() && loggedIn) {
+            tvAuthBadge.text = "Sesi Server: Tersimpan (Siap dipakai)"
+            tvAuthBadge.setTextColor(Color.parseColor("#34D399"))
+        } else {
+            tvAuthBadge.text = "Sesi Server: Belum login — tekan tombol 1 dulu"
+            tvAuthBadge.setTextColor(Color.parseColor("#FBBF24"))
+        }
+        if (CapsaAutoTapService.isReady()) {
+            tvAccBadge.text = "Izin Auto-Susun: AKTIF (Siap Susun 13 Kartu!)"
+            tvAccBadge.setTextColor(Color.parseColor("#34D399"))
+        } else {
+            tvAccBadge.text = "Izin Auto-Susun: BELUM AKTIF — tekan tombol 2 untuk aktifkan"
+            tvAccBadge.setTextColor(Color.parseColor("#FB7185"))
+        }
+    }
+
+    private fun openLoginDialog() {
+        val serverUrl = currentServerUrl()
+        val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0B1310"))
+        }
+
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor("#131F1B"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        val tvTitle = TextView(this).apply {
+            text = "Login Google lalu tunggu halaman Capsa muncul..."
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnClose = Button(this).apply {
+            text = "Tutup"
+            setBackgroundColor(Color.parseColor("#10B981"))
+            setTextColor(Color.parseColor("#052E16"))
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener {
+                CookieManager.getInstance().flush()
+                updateLoginBadge()
+                dialog.dismiss()
+            }
+        }
+        topBar.addView(tvTitle)
+        topBar.addView(btnClose)
+        box.addView(topBar)
+
+        val webView = WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.userAgentString = settings.userAgentString.replace("; wv", "")
+        }
+
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        cm.setAcceptThirdPartyCookies(webView, true)
+
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean = false
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                if (url != null &&
+                    url.startsWith(serverUrl) &&
+                    !url.contains("__cookie_check") &&
+                    !url.contains("applet-auth")
+                ) {
+                    cm.flush()
+                    getSharedPreferences("capsa_prefs", MODE_PRIVATE)
+                        .edit()
+                        .putBoolean("serverLoggedIn", true)
+                        .apply()
+                    tvTitle.text = "Login berhasil! Tekan Tutup lalu tekan 2. MULAI."
+                    updateLoginBadge()
+                }
+            }
+        }
+
+        box.addView(webView)
+        dialog.setContentView(box)
+        dialog.setOnDismissListener {
+            webView.destroy()
+            updateLoginBadge()
+        }
+        dialog.show()
+        webView.loadUrl(serverUrl)
+    }
+
+    inner class AndroidScannerBridge {
+        @JavascriptInterface
+        fun isAvailable(): Boolean = true
+
+        @JavascriptInterface
+        fun getEngineMode(): String = activeEngineMode
+
+        @JavascriptInterface
+        fun scanBase64(base64: String, platform: String, maxCards: Int): String {
+            return try {
+                val clean = base64.substringAfter(",")
+                val bytes = Base64.decode(clean, Base64.DEFAULT)
+                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    ?: return JSONObject().put("error", "Gagal membaca gambar").toString()
+                val cards = try {
+                    LocalCardReader.recognizeCards(
+                        bmp,
+                        platform,
+                        maxCards.coerceIn(1, 39),
+                        allowRotated = true
+                    )
+                } finally {
+                    bmp.recycle()
+                }
+                val arr = JSONArray()
+                cards.forEach { arr.put(it) }
+                JSONObject().put("cards", arr).toString()
+            } catch (e: Exception) {
+                JSONObject().put("error", e.message ?: "Gagal scan lokal").toString()
+            }
+        }
+    }
+
+    private fun openIndukDialog() {
+        val serverUrl = currentServerUrl()
+        val room = currentRoomCode()
+        val engine = selectedEngine()
+        val indukUrl = "$serverUrl/induk?room=$room&apk=1&engine=$engine"
+
+        val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0B1310"))
+        }
+
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor("#131F1B"))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+        val tvTitle = TextView(this).apply {
+            text = "HP Induk · Kamar $room · Tanpa Limit"
+            setTextColor(Color.parseColor("#34D399"))
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnMenu = Button(this).apply {
+            text = "Pengaturan"
+            setBackgroundColor(Color.parseColor("#1E293B"))
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            setOnClickListener {
+                dialog.dismiss()
+            }
+        }
+        topBar.addView(tvTitle)
+        topBar.addView(btnMenu)
+        box.addView(topBar)
+
+        val webView = WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false
+            settings.userAgentString = settings.userAgentString.replace("; wv", "")
+        }
+
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        cm.setAcceptThirdPartyCookies(webView, true)
+
+        webView.addJavascriptInterface(AndroidScannerBridge(), "AndroidScanner")
+
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                runOnUiThread {
+                    request?.grant(request.resources)
+                }
+            }
+
+            override fun onShowFileChooser(
+                view: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                pendingFileCallback?.onReceiveValue(null)
+                pendingFileCallback = filePathCallback
+                return try {
+                    val intent = fileChooserParams?.createIntent()
+                        ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "image/*"
+                        }
+                    fileChooserLauncher.launch(intent)
+                    true
+                } catch (_: Exception) {
+                    pendingFileCallback = null
+                    false
+                }
+            }
+        }
+
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean = false
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                if (url != null &&
+                    url.startsWith(serverUrl) &&
+                    !url.contains("__cookie_check") &&
+                    !url.contains("applet-auth")
+                ) {
+                    cm.flush()
+                    getSharedPreferences("capsa_prefs", MODE_PRIVATE)
+                        .edit()
+                        .putBoolean("serverLoggedIn", true)
+                        .apply()
+                    updateLoginBadge()
+
+                    val indukPatchJs = """
+                    (function() {
+                      if (window.__capsaIndukPatchInstalled) return;
+                      window.__capsaIndukPatchInstalled = true;
+
+                      var styleEl = document.createElement('style');
+                      styleEl.textContent =
+                        '.capsa-flip-col { display: flex !important; flex-direction: column !important; gap: 1.25rem !important; }' +
+                        '.capsa-flip-col > * { margin-top: 0 !important; }' +
+                        '.capsa-flip-builder { display: flex !important; flex-direction: column !important; gap: 0.75rem !important; }' +
+                        '.capsa-flip-builder > * { margin-top: 0 !important; }';
+                      document.head.appendChild(styleEl);
+
+                      function findButtonExactOrSub(substr, exactOnly) {
+                        var btns = document.querySelectorAll('button');
+                        for (var i = 0; i < btns.length; i++) {
+                          var txt = (btns[i].innerText || btns[i].textContent || '').trim();
+                          if (exactOnly ? (txt === substr) : (txt.indexOf(substr) !== -1)) {
+                            return btns[i];
+                          }
+                        }
+                        return null;
+                      }
+
+                      function replaceButtonText(btn, fromStr, toStr) {
+                        if (!btn) return;
+                        var walker = document.createTreeWalker(btn, NodeFilter.SHOW_TEXT, null, false);
+                        var node;
+                        while ((node = walker.nextNode())) {
+                          if (node.nodeValue && node.nodeValue.indexOf(fromStr) !== -1) {
+                            node.nodeValue = node.nodeValue.split(fromStr).join(toStr);
+                          }
+                        }
+                      }
+
+                      var isApplying = false;
+                      function applyUiPatches() {
+                        if (isApplying) return;
+                        isApplying = true;
+                        try {
+                          var btns = document.querySelectorAll('button');
+                          for (var i = 0; i < btns.length; i++) {
+                            var t = (btns[i].innerText || btns[i].textContent || '').trim();
+                            if (t.indexOf('REFRESH DISPLAY') !== -1) {
+                              replaceButtonText(btns[i], 'REFRESH DISPLAY', 'DISPLAY');
+                              if (btns[i].getAttribute('data-capsa-display') !== '1') {
+                                btns[i].setAttribute('data-capsa-display', '1');
+                              }
+                            } else if (t === 'DISPLAY') {
+                              if (btns[i].getAttribute('data-capsa-display') !== '1') {
+                                btns[i].setAttribute('data-capsa-display', '1');
+                              }
+                            }
+                          }
+
+                          var ps = document.querySelectorAll('p');
+                          for (var p = 0; p < ps.length; p++) {
+                            var pt = ps[p].textContent || '';
+                            if (pt.indexOf('tetap tampil sampai tekan Reset Meja') !== -1) {
+                              ps[p].textContent = '13 kartu sisa & susunan siap — saat ronde baru mulai, cukup tekan DISPLAY 1x untuk ganti kartu baru.';
+                            } else if (pt.indexOf('Bawah 5 · Tengah 5 · Atas 3') !== -1) {
+                              ps[p].textContent = pt.replace('Bawah 5 · Tengah 5 · Atas 3', 'Atas 3 · Tengah 5 · Bawah 5');
+                            }
+                          }
+
+                          var s13 = document.getElementById('sisa-13');
+                          if (s13) {
+                            var h2 = s13.querySelector('h2');
+                            if (h2 && h2.textContent && h2.textContent.indexOf('Sisa Kartu Terkunci (Reset Meja untuk ulang)') !== -1) {
+                              h2.textContent = h2.textContent.replace('Sisa Kartu Terkunci (Reset Meja untuk ulang)', 'Sisa Kartu Ronde Ini (Tekan DISPLAY di ronde baru)');
+                            }
+                          }
+
+                          var susunan = document.getElementById('susunan');
+                          if (susunan) {
+                            var sub = susunan.querySelector('p');
+                            if (sub && sub.textContent && sub.textContent.indexOf('Bawah paling kuat') === 0) {
+                              sub.textContent = 'Atas ringan · Tengah menengah · Bawah paling kuat · Pair tidak dipecah';
+                            }
+                            var listBox = susunan.querySelector('div.pt-4');
+                            if (listBox) {
+                              if (!listBox.classList.contains('capsa-flip-col')) {
+                                listBox.classList.add('capsa-flip-col');
+                              }
+                              var ch = listBox.children;
+                              var dividerCount = 0;
+                              for (var j = 0; j < ch.length; j++) {
+                                var el = ch[j];
+                                var text = el.innerText || el.textContent || '';
+                                var targetOrder = '';
+                                if (el.getAttribute('role') === 'tablist') {
+                                  targetOrder = '2';
+                                } else if (text.indexOf('Terdeteksi Susunan Spesial') !== -1) {
+                                  targetOrder = '1';
+                                } else if (el.tagName === 'P') {
+                                  targetOrder = '3';
+                                } else if (text.indexOf('Atas (3 Kartu)') !== -1) {
+                                  targetOrder = '4';
+                                } else if (el.className && el.className.indexOf('border-t') !== -1) {
+                                  dividerCount += 1;
+                                  targetOrder = dividerCount === 1 ? '5' : '7';
+                                } else if (text.indexOf('Tengah (5 Kartu)') !== -1) {
+                                  targetOrder = '6';
+                                } else if (text.indexOf('Bawah (5 Kartu)') !== -1) {
+                                  targetOrder = '8';
+                                }
+                                if (targetOrder && el.style.order !== targetOrder) {
+                                  el.style.order = targetOrder;
+                                }
+                              }
+                            }
+                          }
+
+                          var builder = document.getElementById('susun-induk-raja');
+                          if (builder) {
+                            var divs = builder.querySelectorAll('div');
+                            for (var d = 0; d < divs.length; d++) {
+                              var dc = divs[d].children;
+                              if (dc.length === 3 &&
+                                  (dc[0].textContent || '').indexOf('BAWAH (') !== -1 &&
+                                  (dc[1].textContent || '').indexOf('TENGAH (') !== -1 &&
+                                  (dc[2].textContent || '').indexOf('ATAS (') !== -1) {
+                                if (!divs[d].classList.contains('capsa-flip-builder')) {
+                                  divs[d].classList.add('capsa-flip-builder');
+                                }
+                                if (dc[2].style.order !== '1') dc[2].style.order = '1';
+                                if (dc[1].style.order !== '2') dc[1].style.order = '2';
+                                if (dc[0].style.order !== '3') dc[0].style.order = '3';
+                                break;
+                              }
+                            }
+                          }
+                        } finally {
+                          isApplying = false;
+                        }
+                      }
+
+                      var bypassClick = false;
+                      var resettingNow = false;
+                      document.addEventListener('click', function(e) {
+                        if (bypassClick) return;
+                        var btn = e.target && e.target.closest ? e.target.closest('button') : null;
+                        if (!btn) return;
+                        var label = (btn.innerText || btn.textContent || '').trim();
+                        if (btn.getAttribute('data-capsa-display') !== '1' && label !== 'DISPLAY' && label !== 'REFRESH DISPLAY') {
+                          return;
+                        }
+                        if (resettingNow) {
+                          e.preventDefault();
+                          e.stopImmediatePropagation();
+                          return;
+                        }
+
+                        var bodyTxt = document.body ? (document.body.innerText || '') : '';
+                        var hasFullRound =
+                          bodyTxt.indexOf('P1: 13/13 | P2: 13/13 | P3: 13/13') !== -1 ||
+                          bodyTxt.indexOf('Masuk 39/39') !== -1 ||
+                          bodyTxt.indexOf('Sisa Kartu Terkunci') !== -1 ||
+                          bodyTxt.indexOf('Sisa Kartu Ronde Ini') !== -1;
+
+                        if (!hasFullRound) return;
+
+                        var resetBtn = findButtonExactOrSub('Reset Meja', false);
+                        if (!resetBtn) return;
+
+                        e.preventDefault();
+                        e.stopImmediatePropagation();
+                        resettingNow = true;
+
+                        resetBtn.click();
+
+                        var tries = 0;
+                        var timer = setInterval(function() {
+                          tries += 1;
+                          var txtNow = document.body ? (document.body.innerText || '') : '';
+                          var cleared =
+                            txtNow.indexOf('Masuk 0/39') !== -1 &&
+                            txtNow.indexOf('Sisa Kartu Terkunci') === -1 &&
+                            txtNow.indexOf('Sisa Kartu Ronde Ini') === -1;
+                          if ((cleared && tries >= 2) || tries >= 10) {
+                            clearInterval(timer);
+                            setTimeout(function() {
+                              resettingNow = false;
+                              var targetBtn =
+                                document.querySelector('button[data-capsa-display="1"]') ||
+                                findButtonExactOrSub('DISPLAY', true) ||
+                                findButtonExactOrSub('REFRESH DISPLAY', false);
+                              if (targetBtn) {
+                                bypassClick = true;
+                                targetBtn.click();
+                                setTimeout(function() { bypassClick = false; }, 120);
+                              }
+                            }, 240);
+                          }
+                        }, 50);
+                      }, true);
+
+                      applyUiPatches();
+                      var obs = new MutationObserver(function() {
+                        applyUiPatches();
+                      });
+                      if (document.body) {
+                        obs.observe(document.body, { childList: true, subtree: true, characterData: true });
+                      }
+                    })();
+                    """.trimIndent()
+                    view?.evaluateJavascript(indukPatchJs, null)
+                }
+            }
+        }
+
+        box.addView(webView)
+        dialog.setContentView(box)
+        dialog.setOnDismissListener {
+            pendingFileCallback?.onReceiveValue(null)
+            pendingFileCallback = null
+            webView.destroy()
+            updateLoginBadge()
+        }
+        dialog.show()
+        webView.loadUrl(indukUrl)
+        tvStatus.text = "Mode Induk APK aktif (Kamar $room · Tanpa Limit)."
+    }
+
+    override fun onStart() {
+        super.onStart()
+        updateLoginBadge()
+        val filter = IntentFilter(ScreenScanService.ACTION_STATUS_BROADCAST)
+        ContextCompat.registerReceiver(
+            this,
+            statusReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+    }
+
+    override fun onResume() {
+        super.onResume()
+        updateLoginBadge()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        try {
+            unregisterReceiver(statusReceiver)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun ensureOverlayThenCapture() {
+        if (!Settings.canDrawOverlays(this) && !overlayPrompted) {
+            overlayPrompted = true
+            Toast.makeText(
+                this,
+                "Aktifkan 'Tampil di atas aplikasi lain' agar Koin Mengambang muncul!",
+                Toast.LENGTH_LONG
+            ).show()
+            try {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+                overlayPermLauncher.launch(intent)
+                return
+            } catch (_: Exception) {
+            }
+        }
+        requestScreenCapture()
+    }
+
+    private fun requestScreenCapture() {
+        val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+        screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
+    }
+}
+
+object LocalCardReader {
+
+    private val recognizer by lazy {
+        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    }
+
+    private data class Candidate(
+        val code: String,
+        val score: Float,
+        val cx: Int,
+        val cy: Int
+    )
+
+    fun warmUp() {
+        try {
+            val dummy = Bitmap.createBitmap(32, 32, Bitmap.Config.ARGB_8888)
+            runOcrSync(dummy)
+            dummy.recycle()
+        } catch (_: Exception) {
+        }
+    }
+
+    fun hasWhiteCardAreaInThumb(thumbPixels: IntArray): Boolean {
+        var whiteSamples = 0
+        val startIdx = 32 * 3
+        for (i in startIdx until thumbPixels.size) {
+            val p = thumbPixels[i]
+            val r = (p shr 16) and 0xFF
+            val g = (p shr 8) and 0xFF
+            val b = p and 0xFF
+            val maxC = max(r, max(g, b))
+            val minC = min(r, min(g, b))
+            if (r > 165 && g > 165 && b > 165 && (maxC - minC) < 58) {
+                whiteSamples += 1
+                if (whiteSamples >= 3) return true
+            }
+        }
+        return false
+    }
+
+    fun hasWhiteCardArea(bmp: Bitmap): Boolean {
+        val stepX = max(12, bmp.width / 28)
+        val stepY = max(12, bmp.height / 20)
+        val yStart = (bmp.height * 0.14f).toInt()
+        val yEnd = (bmp.height * 0.96f).toInt()
+        var whiteSamples = 0
+        var y = yStart
+        while (y < yEnd) {
+            var x = 0
+            while (x < bmp.width) {
+                val p = bmp.getPixel(x, y)
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                val maxC = max(r, max(g, b))
+                val minC = min(r, min(g, b))
+                if (r > 165 && g > 165 && b > 165 && (maxC - minC) < 58) {
+                    whiteSamples += 1
+                    if (whiteSamples >= 8) return true
+                }
+                x += stepX
+            }
+            y += stepY
+        }
+        return false
+    }
+
+    data class StripScanResult(
+        val cards: List<String>,
+        val cardRects: Map<String, Rect>,
+        val bmpW: Int,
+        val bmpH: Int
+    )
+
+    private fun unrotateRect(r: Rect, rotW: Int, rotH: Int, deg: Int): Rect {
+        fun mapPt(rx: Int, ry: Int): Pair<Int, Int> = when (((deg % 360) + 360) % 360) {
+            90 -> ry to (rotW - rx)
+            180 -> (rotW - rx) to (rotH - ry)
+            270 -> (rotH - ry) to rx
+            else -> rx to ry
+        }
+        val (x1, y1) = mapPt(r.left, r.top)
+        val (x2, y2) = mapPt(r.right, r.bottom)
+        return Rect(min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+    }
+
+    private fun unrotateStripResult(res: StripScanResult, deg: Int, srcW: Int, srcH: Int): StripScanResult {
+        if (((deg % 360) + 360) % 360 == 0 || res.cardRects.isEmpty()) {
+            return StripScanResult(res.cards, res.cardRects, srcW, srcH)
+        }
+        val mapped = LinkedHashMap<String, Rect>(res.cardRects.size)
+        for ((code, rect) in res.cardRects) {
+            mapped[code] = unrotateRect(rect, res.bmpW, res.bmpH, deg)
+        }
+        return StripScanResult(res.cards, mapped, srcW, srcH)
+    }
+
+    fun recognizeStripWithRectsRotationHint(
+        src: Bitmap,
+        platform: String,
+        maxCards: Int,
+        preferredDeg: Int,
+        allowFallbackRotations: Boolean = true
+    ): Pair<StripScanResult, Int> {
+        val firstBmp = rotateBitmap(src, preferredDeg)
+        val firstRes = try {
+            if (maxCards <= 13 && firstBmp.width > firstBmp.height) {
+                scanHorizontalCardStripWithRects(firstBmp, maxCards)
+            } else {
+                StripScanResult(emptyList(), emptyMap(), firstBmp.width, firstBmp.height)
+            }
+        } finally {
+            if (firstBmp !== src) firstBmp.recycle()
+        }
+        if (firstRes.cards.size >= 9 || !allowFallbackRotations) {
+            return unrotateStripResult(firstRes, preferredDeg, src.width, src.height) to preferredDeg
+        }
+        var bestRes = firstRes
+        var bestDeg = preferredDeg
+        for (deg in intArrayOf(0, 90, 270)) {
+            if (deg == preferredDeg) continue
+            val rotated = rotateBitmap(src, deg)
+            val res = try {
+                if (maxCards <= 13 && rotated.width > rotated.height) {
+                    scanHorizontalCardStripWithRects(rotated, maxCards)
+                } else {
+                    StripScanResult(emptyList(), emptyMap(), rotated.width, rotated.height)
+                }
+            } finally {
+                if (rotated !== src) rotated.recycle()
+            }
+            if (res.cards.size > bestRes.cards.size) {
+                bestRes = res
+                bestDeg = deg
+            }
+            if (bestRes.cards.size >= 9) break
+        }
+        return unrotateStripResult(bestRes, bestDeg, src.width, src.height) to bestDeg
+    }
+
+    fun recognizeCardsWithRotationHint(
+        src: Bitmap,
+        platform: String,
+        maxCards: Int,
+        preferredDeg: Int,
+        allowFallbackRotations: Boolean = true,
+        stripOnly: Boolean = true
+    ): Pair<List<String>, Int> {
+        val firstBmp = rotateBitmap(src, preferredDeg)
+        val firstRes = try {
+            scanSingleOrientation(firstBmp, platform, maxCards, skipTopBanner = true, stripOnly = stripOnly)
+        } finally {
+            if (firstBmp !== src) firstBmp.recycle()
+        }
+        if (firstRes.size >= 9 || !allowFallbackRotations) {
+            return firstRes to preferredDeg
+        }
+        var bestList = firstRes
+        var bestDeg = preferredDeg
+        for (deg in intArrayOf(0, 90, 270)) {
+            if (deg == preferredDeg) continue
+            val rotated = rotateBitmap(src, deg)
+            val res = try {
+                scanSingleOrientation(rotated, platform, maxCards, skipTopBanner = true, stripOnly = stripOnly)
+            } finally {
+                if (rotated !== src) rotated.recycle()
+            }
+            if (res.size > bestList.size) {
+                bestList = res
+                bestDeg = deg
+            }
+            if (bestList.size >= 9) break
+        }
+        return bestList to bestDeg
+    }
+
+    fun recognizeCards(
+        src: Bitmap,
+        platform: String,
+        maxCards: Int,
+        allowRotated: Boolean = false
+    ): List<String> {
+        val best = scanSingleOrientation(src, platform, maxCards, skipTopBanner = false)
+        if (best.size >= 5 || !allowRotated) {
+            return best
+        }
+        var topList = best
+        for (deg in intArrayOf(90, 270)) {
+            val rotated = rotateBitmap(src, deg)
+            val res = try {
+                scanSingleOrientation(rotated, platform, maxCards, skipTopBanner = false)
+            } finally {
+                if (rotated !== src) rotated.recycle()
+            }
+            if (res.size > topList.size) {
+                topList = res
+            }
+            if (topList.size >= 5) break
+        }
+        if (topList.isEmpty()) {
+            val rot180 = rotateBitmap(src, 180)
+            val res180 = try {
+                scanSingleOrientation(rot180, platform, maxCards, skipTopBanner = false)
+            } finally {
+                if (rot180 !== src) rot180.recycle()
+            }
+            if (res180.size > topList.size) topList = res180
+        }
+        return topList
+    }
+
+    private fun rotateBitmap(src: Bitmap, deg: Int): Bitmap {
+        if (deg == 0) return src
+        val m = Matrix().apply { postRotate(deg.toFloat()) }
+        return Bitmap.createBitmap(src, 0, 0, src.width, src.height, m, true)
+    }
+
+    private fun runOcrSync(bmp: Bitmap): Text? {
+        val latch = CountDownLatch(1)
+        var textResult: Text? = null
+        recognizer.process(InputImage.fromBitmap(bmp, 0))
+            .addOnSuccessListener {
+                textResult = it
+                latch.countDown()
+            }
+            .addOnFailureListener {
+                latch.countDown()
+            }
+        latch.await(2500, TimeUnit.MILLISECONDS)
+        return textResult
+    }
+
+    // Reads the live IDNPoker landscape countdown stopwatch integer (0..45) strictly inside the circle (x=0.783..0.823, y=0.100..0.158)
+    // Tight crop excludes the yellow circular border arcs so ML Kit OCR never misreads arcs as extra digits.
+    fun readIdnCountdownSeconds(bmp: Bitmap): Int? {
+        val w = bmp.width
+        val h = bmp.height
+        if (w <= h || w < 360 || h < 200) return null
+        val x0 = (w * 0.783f).toInt().coerceIn(0, w - 1)
+        val y0 = (h * 0.100f).toInt().coerceIn(0, h - 1)
+        val cw = (w * 0.040f).toInt().coerceIn(16, w - x0)
+        val ch = (h * 0.058f).toInt().coerceIn(16, h - y0)
+        return try {
+            val crop = Bitmap.createBitmap(bmp, x0, y0, cw, ch)
+            val up = Bitmap.createScaledBitmap(crop, cw * 3, ch * 3, true)
+            crop.recycle()
+            val bw = up.width
+            val bh = up.height
+            val px = IntArray(bw * bh)
+            up.getPixels(px, 0, bw, 0, 0, bw, bh)
+            for (i in px.indices) {
+                val p = px[i]
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                val isDigitInk = (r >= 155 && g >= 130 && r - b >= 25) || (r >= 190 && g >= 190 && b >= 180)
+                px[i] = if (isDigitInk) Color.BLACK else Color.WHITE
+            }
+            val clean = Bitmap.createBitmap(bw + 32, bh + 32, Bitmap.Config.ARGB_8888)
+            val c = android.graphics.Canvas(clean)
+            c.drawColor(Color.WHITE)
+            val digitBmp = Bitmap.createBitmap(px, bw, bh, Bitmap.Config.ARGB_8888)
+            c.drawBitmap(digitBmp, 16f, 16f, null)
+            digitBmp.recycle()
+            up.recycle()
+            val res = try {
+                runOcrSync(clean)
+            } finally {
+                clean.recycle()
+            }
+            val raw = res?.text?.trim().orEmpty()
+            val digits = raw.replace(Regex("[^0-9]"), "")
+            if (digits.length !in 1..2) return null
+            val v = digits.toIntOrNull()
+            if (v != null && v in 0..46) v else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun normalizeRankToken(raw: String): String? {
+        val clean = raw.trim().uppercase().replace(".", "").replace(",", "")
+        if (clean.isEmpty() || clean.startsWith("+") || clean.startsWith("-")) return null
+        return when (clean) {
+            "10", "IO", "I0", "L0", "1O", "T" -> "10"
+            "A" -> "A"
+            "K" -> "K"
+            "Q", "O", "0" -> "Q"
+            "J" -> "J"
+            "9", "8", "7", "6", "5", "4", "3", "2" -> clean
+            else -> null
+        }
+    }
+
+    private fun isWhiteCardPixel(p: Int): Boolean {
+        val r = (p shr 16) and 0xFF
+        val g = (p shr 8) and 0xFF
+        val b = p and 0xFF
+        val maxC = max(r, max(g, b))
+        val minC = min(r, min(g, b))
+        return r > 152 && g > 152 && b > 152 && (maxC - minC) < 66
+    }
+
+    private fun isStrictCardWhite(p: Int): Boolean {
+        val r = (p shr 16) and 0xFF
+        val g = (p shr 8) and 0xFF
+        val b = p and 0xFF
+        val maxC = max(r, max(g, b))
+        val minC = min(r, min(g, b))
+        return r > 182 && g > 182 && b > 182 && (maxC - minC) < 42
+    }
+
+    private fun isPureCardFaceWhite(p: Int): Boolean {
+        val r = (p shr 16) and 0xFF
+        val g = (p shr 8) and 0xFF
+        val b = p and 0xFF
+        val maxC = max(r, max(g, b))
+        val minC = min(r, min(g, b))
+        return r > 192 && g > 186 && b > 175 && (maxC - minC) < 54
+    }
+
+    private fun classifyInkPixel(p: Int): Int {
+        val r = (p shr 16) and 0xFF
+        val g = (p shr 8) and 0xFF
+        val b = p and 0xFF
+        if (r > 62 && r - g > 30 && r - b > 30 && g < 168) return 1 // Red (bright top + dark maroon bottom, skips pink anti-aliasing)
+        val lum = (r * 30 + g * 59 + b * 11) / 100
+        if (b > r + 26 && b > g + 12 && lum < 175) return 3 // Blue Diamond (4-color deck)
+        if (lum < 146) return 2 // Black/Dark (S/C)
+        if (g > r + 18 && g > b + 10 && lum < 178) return 2 // Green Club (4-color deck)
+        return 0
+    }
+
+    private fun classifyCornerInkPixel(p: Int, forcedInk: Int, cardWhiteLum: Int, warmBiasRG: Int = 0): Int {
+        val r = (p shr 16) and 0xFF
+        val g = (p shr 8) and 0xFF
+        val b = p and 0xFF
+        val lum = (r * 30 + g * 59 + b * 11) / 100
+        val rg = r - g - warmBiasRG
+        val rb = r - b - warmBiasRG
+        val minGb = min(g, b)
+        val darkCut = (cardWhiteLum * 0.78f).toInt().coerceIn(135, 184)
+        if (forcedInk == 1) {
+            return if (r > 60 && rg >= 15 && (r - minGb - warmBiasRG) >= 18 && (rg * 100 >= rb * 55) && minGb < cardWhiteLum - 16) 1 else 0
+        }
+        if (forcedInk == 3) {
+            return if (b - r >= 22 && b - g >= 10 && lum < cardWhiteLum - 20) 3 else 0
+        }
+        if (forcedInk == 2) {
+            if (lum < darkCut && rb < 34) return 2
+            if (g - r >= 16 && g - b >= 10 && lum < cardWhiteLum - 20) return 2
+            return 0
+        }
+        if (r > 60 && rg >= 22 && (r - minGb - warmBiasRG) >= 24 && (rg * 100 >= rb * 60) && minGb < cardWhiteLum - 18) return 1
+        if (b - r >= 24 && b - g >= 12 && lum < cardWhiteLum - 20) return 3
+        if (lum < darkCut && rb < 34) return 2
+        if (g - r >= 16 && g - b >= 10 && lum < cardWhiteLum - 20) return 2
+        return 0
+    }
+
+    private fun cornerInkGray(p: Int, forcedInk: Int, cardWhiteLum: Int): Int {
+        val r = (p shr 16) and 0xFF
+        val g = (p shr 8) and 0xFF
+        val b = p and 0xFF
+        val sig = when (forcedInk) {
+            1 -> min(g, b)
+            3 -> r
+            else -> (r * 30 + g * 59 + b * 11) / 100
+        }
+        val maxSig = (cardWhiteLum - 16).coerceAtLeast(90)
+        return ((sig * 120) / maxSig).coerceIn(0, 128)
+    }
+
+    private fun cropAndZoomCardZone(src: Bitmap, skipTopBanner: Boolean): Bitmap {
+        val sw = src.width
+        val sh = src.height
+        val yStart = if (skipTopBanner) (sh * 0.14f).toInt() else 0
+        val ySpan = (sh - yStart).coerceAtLeast(1)
+        val cols = 48
+        val rows = 44
+        val rowCounts = IntArray(rows)
+        val rowMinX = IntArray(rows) { sw }
+        val rowMaxX = IntArray(rows) { 0 }
+
+        for (r in 0 until rows) {
+            val y = (yStart + ((r + 0.5f) * ySpan / rows)).toInt().coerceIn(0, sh - 1)
+            var cnt = 0
+            for (c in 0 until cols) {
+                val x = (((c + 0.5f) * sw) / cols).toInt().coerceIn(0, sw - 1)
+                if (isStrictCardWhite(src.getPixel(x, y))) {
+                    cnt += 1
+                    if (x < rowMinX[r]) rowMinX[r] = x
+                    if (x > rowMaxX[r]) rowMaxX[r] = x
+                }
+            }
+            rowCounts[r] = cnt
+        }
+
+        // Find the largest contiguous card-white band (bridges 1 sparse row; ignores tiny chip/lobby buttons)
+        var bestSum = 0
+        var bestR0 = -1
+        var bestR1 = -1
+        var r = 0
+        while (r < rows) {
+            if (rowCounts[r] >= 5) {
+                var end = r
+                var sum = rowCounts[r]
+                var gap = 0
+                var k = r + 1
+                while (k < rows) {
+                    if (rowCounts[k] >= 4) {
+                        sum += rowCounts[k]
+                        end = k
+                        gap = 0
+                    } else {
+                        gap += 1
+                        if (gap > 1) break
+                    }
+                    k += 1
+                }
+                if (sum > bestSum) {
+                    bestSum = sum
+                    bestR0 = r
+                    bestR1 = end
+                }
+                r = k + 1
+            } else {
+                r += 1
+            }
+        }
+
+        val cx0: Int
+        val cy0: Int
+        val cx1: Int
+        val cy1: Int
+        if (bestR0 != -1 && bestSum >= 10) {
+            var bandMinX = sw
+            var bandMaxX = 0
+            for (k in bestR0..bestR1) {
+                if (rowCounts[k] >= 4) {
+                    if (rowMinX[k] < bandMinX) bandMinX = rowMinX[k]
+                    if (rowMaxX[k] > bandMaxX) bandMaxX = rowMaxX[k]
+                }
+            }
+            val padX = max(44, sw / 16)
+            val padY = max(36, sh / 14)
+            val rawY0 = yStart + (bestR0 * ySpan / rows)
+            val rawY1 = yStart + ((bestR1 + 1) * ySpan / rows)
+            cx0 = (bandMinX - padX).coerceAtLeast(0)
+            cx1 = (bandMaxX + padX).coerceAtMost(sw)
+            cy0 = (rawY0 - padY).coerceAtLeast(yStart)
+            cy1 = (rawY1 + padY).coerceAtMost(sh)
+        } else {
+            cx0 = 0
+            cy0 = yStart
+            cx1 = sw
+            cy1 = sh
+        }
+
+        val cw = cx1 - cx0
+        val ch = cy1 - cy0
+        if (cw < 90 || ch < 60) return src
+
+        val cropped = if (cx0 == 0 && cy0 == 0 && cw == sw && ch == sh) {
+            src
+        } else {
+            Bitmap.createBitmap(src, cx0, cy0, cw, ch)
+        }
+
+        val zoom = min(2.5f, min(2400f / cw.toFloat(), 1320f / ch.toFloat()))
+        if (zoom >= 1.18f) {

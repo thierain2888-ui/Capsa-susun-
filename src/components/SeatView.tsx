@@ -11,6 +11,7 @@ import {
   RANKS_DESC,
   SUITS,
   detectSpecialHand,
+  solveAntiBustAgainstOpponents,
   solveBestCapsa,
   sortCardsDesc,
   validateArrangement,
@@ -18,6 +19,8 @@ import {
 import type { CapsaArrangement, RoomState, SeatNumber } from '../types/room.ts';
 import { PickerCardButton, PokerCardFace } from './PlayingCardTile.tsx';
 import { CardScannerPanel } from './CardScannerPanel.tsx';
+import { AntiBustPanel } from './AntiBustPanel.tsx';
+import { RoundTimerBadge } from './RoundTimerBadge.tsx';
 
 interface SeatViewProps {
   room: RoomState;
@@ -81,17 +84,43 @@ export function SeatView({
 
   const myCardSet = useMemo(() => new Set(seat.cards), [seat.cards]);
 
-  // Run instant Capsa Susun solver whenever 13 cards are chosen
+  const hasP4Opponent =
+    seatNumber !== 4 && room.seats[3].cards.length === 13;
+
+  // Run instant Capsa Susun solver whenever 13 cards are chosen;
+  // when facing known P4 opponent (13 cards), compute robust Anti-Tembus arrangement
+  // that protects against opponent switching cards (breaking Full House/Flush) before lock.
   const suggestions = useMemo(() => {
     if (seat.cards.length !== 13) return [];
     return solveBestCapsa(seat.cards);
   }, [seat.cards]);
 
+  const defaultAutoArrangement = useMemo<CapsaArrangement | null>(() => {
+    if (seat.cards.length !== 13) return null;
+    if (hasP4Opponent) {
+      const p4 = room.seats[3];
+      const robust = solveAntiBustAgainstOpponents(seat.cards, [
+        {
+          seat: 4,
+          name: `${p4.name} (Musuh)`,
+          cards: p4.cards,
+          apparentArrangement: p4.arrangement,
+        },
+      ]);
+      if (robust) {
+        return robust.rajaKeliling?.isGuaranteedRajaKeliling
+          ? robust.rajaKeliling.arrangement
+          : robust.antiBust.arrangement;
+      }
+    }
+    return suggestions[0]?.arrangement ?? null;
+  }, [seat.cards, hasP4Opponent, room.seats, suggestions]);
+
   const specialHand = useMemo(() => {
     return detectSpecialHand(seat.cards);
   }, [seat.cards]);
 
-  // Determine active arrangement: either saved on server or default top solver suggestion
+  // Determine active arrangement: either saved on server or default robust suggestion
   const activeArrangement: CapsaArrangement | null = useMemo(() => {
     if (seat.cards.length !== 13) return null;
     if (
@@ -102,16 +131,16 @@ export function SeatView({
     ) {
       return seat.arrangement;
     }
-    return suggestions[0]?.arrangement ?? null;
-  }, [seat.cards.length, seat.arrangement, suggestions]);
+    return defaultAutoArrangement;
+  }, [seat.cards.length, seat.arrangement, defaultAutoArrangement]);
 
-  // Auto-persist top suggestion when player reaches 13 cards and has no arrangement yet
+  // Auto-persist robust suggestion when player reaches 13 cards and has no arrangement yet
   useEffect(() => {
-    if (seat.cards.length === 13 && !seat.arrangement && suggestions[0]) {
-      const val = validateArrangement(suggestions[0].arrangement);
-      onSaveArrangement(seatNumber, suggestions[0].arrangement, val.isValid);
+    if (seat.cards.length === 13 && !seat.arrangement && defaultAutoArrangement) {
+      const val = validateArrangement(defaultAutoArrangement);
+      onSaveArrangement(seatNumber, defaultAutoArrangement, val.isValid);
     }
-  }, [seat.cards.length, seat.arrangement, suggestions, seatNumber, onSaveArrangement]);
+  }, [seat.cards.length, seat.arrangement, defaultAutoArrangement, seatNumber, onSaveArrangement]);
 
   const validation = useMemo(() => {
     if (!activeArrangement) return null;
@@ -186,29 +215,33 @@ export function SeatView({
           />
         </div>
 
-        {/* Segmented Seat Switcher (3 Beta HP: P1-P3) */}
-        <div className="flex items-center gap-1 rounded-xl bg-[#0B110F] p-1 border border-[#1C2722]">
-          {([1, 2, 3] as SeatNumber[]).map((num) => {
-            const active = num === seatNumber;
-            const s = room.seats[num - 1];
-            return (
-              <button
-                key={num}
-                type="button"
-                onClick={() => {
-                  setSelectedSwap(null);
-                  onSwitchSeat(num);
-                }}
-                className={`min-h-[36px] rounded-lg px-2.5 sm:px-3 py-1.5 font-mono text-xs font-bold tabular-nums transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  active
-                    ? 'bg-amber-500 text-[#090E0C]'
-                    : 'text-[#96A69F] hover:text-white hover:bg-[#19231F]'
-                }`}
-              >
-                P{num} ({s.cards.length})
-              </button>
-            );
-          })}
+        <div className="flex items-center gap-2">
+          <RoundTimerBadge endsAt={room.roundTimerEndsAt} compact />
+
+          {/* Segmented Seat Switcher (3 Beta HP: P1-P3) */}
+          <div className="flex items-center gap-1 rounded-xl bg-[#0B110F] p-1 border border-[#1C2722]">
+            {([1, 2, 3] as SeatNumber[]).map((num) => {
+              const active = num === seatNumber;
+              const s = room.seats[num - 1];
+              return (
+                <button
+                  key={num}
+                  type="button"
+                  onClick={() => {
+                    setSelectedSwap(null);
+                    onSwitchSeat(num);
+                  }}
+                  className={`min-h-[36px] rounded-lg px-2.5 sm:px-3 py-1.5 font-mono text-xs font-bold tabular-nums transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    active
+                      ? 'bg-amber-500 text-[#090E0C]'
+                      : 'text-[#96A69F] hover:text-white hover:bg-[#19231F]'
+                  }`}
+                >
+                  P{num} ({s.cards.length})
+                </button>
+              );
+            })}
+          </div>
         </div>
       </div>
 
@@ -366,11 +399,27 @@ export function SeatView({
                 </div>
               )}
 
-              {/* Solver Strategy Presets */}
+              {/* Notice when Induk turned OFF P4 sync */}
+              {seatNumber !== 4 && !room.shareOpponent && (
+                <div className="rounded-xl border border-[#24322C] bg-[#0B110F] px-3 py-2 text-[11px] text-[#94A59D]">
+                  Sinkron kartu musuh (P4) sedang <strong className="text-slate-200">OFF</strong> dari Induk — susunan memakai kartu meja yang terlihat.
+                </div>
+              )}
+
+              {/* Anti-Bust / Robust Counter-Arrangement Analyzer (when any opponent has 13 cards) */}
+              <AntiBustPanel
+                room={room}
+                seatNumber={seatNumber}
+                myCards={seat.cards}
+                activeArrangement={activeArrangement}
+                onApplyArrangement={applySuggestion}
+              />
+
+              {/* Standard Solver Strategy Presets */}
               {suggestions.length > 0 && (
                 <div>
                   <p className="mb-2 text-xs font-medium text-[#8B9B94]">
-                    Pilih Rekomendasi Solver:
+                    Opsi Susun Mandiri (Tanpa Hitung Variasi Musuh):
                   </p>
                   <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-3">
                     {suggestions.map((sug, idx) => {
@@ -391,7 +440,7 @@ export function SeatView({
                           }`}
                         >
                           <div className="text-[11px] font-bold truncate">
-                            {idx === 0 ? 'Terbaik' : `Opsi ${idx + 1}`}
+                            {idx === 0 ? 'Kuat Standar' : `Opsi ${idx + 1}`}
                           </div>
                           <div className="text-[10px] text-[#8B9B94] truncate">
                             {sug.frontEval.label}

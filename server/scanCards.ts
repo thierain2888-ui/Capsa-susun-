@@ -127,9 +127,30 @@ async function generateVisionJson(
   }
 }
 
+async function generateFastVisionJson(
+  ai: GoogleGenAI,
+  params: {
+    contents: { parts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> };
+    systemInstruction: string;
+    responseSchema: Record<string, unknown>;
+  },
+) {
+  return await generateWithRetry(() =>
+    ai.models.generateContent({
+      model: 'gemini-3.1-flash-lite',
+      contents: params.contents,
+      config: {
+        systemInstruction: params.systemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema: params.responseSchema,
+      },
+    }),
+  );
+}
+
 /**
  * Trims black letterbox borders (common in portrait phone screenshots of square/landscape tables)
- * and lightly sharpens card corner text if ImageMagick is available.
+ * and outputs a compact high-quality JPEG so vision calls stay fast.
  */
 async function trimAndSharpenImage(
   base64Data: string,
@@ -138,7 +159,7 @@ async function trimAndSharpenImage(
   const ext = mimeType.includes('png') ? 'png' : 'jpg';
   const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'capsa-trim-'));
   const srcPath = path.join(tmpDir, `src.${ext}`);
-  const outPath = path.join(tmpDir, 'trimmed.png');
+  const outPath = path.join(tmpDir, 'trimmed.jpg');
 
   try {
     await fs.writeFile(srcPath, Buffer.from(base64Data, 'base64'));
@@ -148,6 +169,8 @@ async function trimAndSharpenImage(
       '6%',
       '-trim',
       '+repage',
+      '-quality',
+      '90',
       outPath,
     ]);
     const { stdout } = await execFileAsync('identify', ['-format', '%w %h', outPath]);
@@ -156,7 +179,7 @@ async function trimAndSharpenImage(
     const height = Number(hStr) || 0;
     if (width >= 200 && height >= 200) {
       const buf = await fs.readFile(outPath);
-      return { data: buf.toString('base64'), mimeType: 'image/png', width, height };
+      return { data: buf.toString('base64'), mimeType: 'image/jpeg', width, height };
     }
   } catch {
     // Graceful fallback if ImageMagick isn't present
@@ -240,6 +263,133 @@ async function buildTableSeatCrops(
   }
 }
 
+/**
+ * Generates 2 overlapping 1.4x zoomed JPEG crops of the IDNPoker 13-card bottom tray
+ * on landscape phone screenshots (e.g. 1600x720, 20:9) so tiny corner pips (♠ vs ♣ on K/Q/J)
+ * are razor-sharp while keeping payload tiny (~70 KB total) for ~2-3s scanning.
+ */
+async function buildIdnBottomTrayCrops(
+  base64Data: string,
+  mimeType: string,
+): Promise<Array<{ label: string; mimeType: string; data: string }>> {
+  const ext = mimeType.includes('png') ? 'png' : 'jpg';
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'capsa-idn-tray-'));
+  const srcPath = path.join(tmpDir, `src.${ext}`);
+
+  try {
+    await fs.writeFile(srcPath, Buffer.from(base64Data, 'base64'));
+    const { stdout } = await execFileAsync('identify', ['-format', '%w %h', srcPath]);
+    const [wStr, hStr] = stdout.trim().split(/\s+/);
+    const w = Number(wStr);
+    const h = Number(hStr);
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w < 500 || h < 240) {
+      return [];
+    }
+
+    const aspect = w / h;
+    if (aspect < 1.65) {
+      return [];
+    }
+
+    const strips = [
+      { label: 'Zoom Tray Bawah Kiri (kartu 1–7)', x: 0.115, y: 0.77, cw: 0.455, ch: 0.215 },
+      { label: 'Zoom Tray Bawah Kanan (kartu 7–13)', x: 0.475, y: 0.77, cw: 0.425, ch: 0.215 },
+    ];
+
+    const out: Array<{ label: string; mimeType: string; data: string }> = [];
+    for (let i = 0; i < strips.length; i++) {
+      const r = strips[i];
+      const cw = Math.round(w * r.cw);
+      const ch = Math.round(h * r.ch);
+      const cx = Math.round(w * r.x);
+      const cy = Math.round(h * r.y);
+      const outPath = path.join(tmpDir, `tray_${i}.jpg`);
+
+      await execFileAsync('convert', [
+        srcPath,
+        '-crop',
+        `${cw}x${ch}+${cx}+${cy}`,
+        '+repage',
+        '-filter',
+        'Mitchell',
+        '-resize',
+        '140%',
+        '-quality',
+        '90',
+        outPath,
+      ]);
+
+      const buf = await fs.readFile(outPath);
+      out.push({
+        label: r.label,
+        mimeType: 'image/jpeg',
+        data: buf.toString('base64'),
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/**
+ * Generates a zoomed 1.6x JPEG crop of the IDNPoker center 3-5-5 glass card box
+ * (when the player has already placed their 13 cards inside the box, like WA0005/WA0006)
+ * so tiny corner pips (♠ vs ♣ on K/Q/J) read 13/13 cleanly in ~3 seconds.
+ */
+async function buildIdnCenterBoardCrop(
+  base64Data: string,
+  mimeType: string,
+): Promise<{ label: string; mimeType: string; data: string } | null> {
+  const ext = mimeType.includes('png') ? 'png' : 'jpg';
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'capsa-idn-box-'));
+  const srcPath = path.join(tmpDir, `src.${ext}`);
+  const outPath = path.join(tmpDir, 'box.jpg');
+
+  try {
+    await fs.writeFile(srcPath, Buffer.from(base64Data, 'base64'));
+    const { stdout } = await execFileAsync('identify', ['-format', '%w %h', srcPath]);
+    const [wStr, hStr] = stdout.trim().split(/\s+/);
+    const w = Number(wStr);
+    const h = Number(hStr);
+    if (!Number.isFinite(w) || !Number.isFinite(h) || w < 500 || h < 240 || w / h < 1.65) {
+      return null;
+    }
+
+    const cw = Math.round(w * 0.34);
+    const ch = Math.round(h * 0.56);
+    const cx = Math.round(w * 0.33);
+    const cy = Math.round(h * 0.14);
+
+    await execFileAsync('convert', [
+      srcPath,
+      '-crop',
+      `${cw}x${ch}+${cx}+${cy}`,
+      '+repage',
+      '-filter',
+      'Mitchell',
+      '-resize',
+      '160%',
+      '-quality',
+      '92',
+      outPath,
+    ]);
+
+    const buf = await fs.readFile(outPath);
+    return {
+      label: 'Zoom Kotak 3-5-5 Tengah IDNPoker',
+      mimeType: 'image/jpeg',
+      data: buf.toString('base64'),
+    };
+  } catch {
+    return null;
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 const CAPSA_DECK_VISUAL_GUIDE = `Kamu adalah scanner kartu remi Capsa Susun ultra-cepat dan presisi tinggi untuk:
 A) PKV Games & IDNPoker (meja ungu/hijau, pita label hijau/biru/ungu di bawah kartu, indeks kiri-atas + pip besar tengah-kanan), DAN
 B) Capsa Susun Klasik Meja Biru (kartu putih cerah bertumpuk rapat vertikal & horizontal, angka ramping tinggi, lambang kembang kecil tepat di bawah angka pada pojok kiri-atas, kartu J/Q/K bergambar tokoh klasik, kartu 2–10 menunjukkan titik kembang di badan kartu).
@@ -267,7 +417,11 @@ ATURAN PEMBACAAN PRESISI:
 5. VERIFIKASI JUMLAH & KOMBINASI:
    - Setiap tangan Capsa Susun terdiri dari 13 kartu (3 Atas + 5 Tengah + 5 Bawah), TANPA duplikat.
    - Jika ada pita teks PKV ("One Pair", "Three of a kind", "Straight", "Full House"), cocokkan dengan angka kartu.
-   - Pada meja tanpa pita teks (Meja Biru klasik), hitung tepat 3 kartu di baris atas, 5 di tengah, dan 5 di bawah dari kiri ke kanan.`;
+   - Pada meja tanpa pita teks (Meja Biru klasik), hitung tepat 3 kartu di baris atas, 5 di tengah, dan 5 di bawah dari kiri ke kanan.
+6. KHUSUS IDNPOKER LAYAR PENUH (13 KARTU BERDERET DI BAWAH):
+   - Jika tersedia gambar perbesaran "Zoom Tray Bawah Kiri (kartu 1–7)" dan "Zoom Tray Bawah Kanan (kartu 7–13)", WAJIB baca berurutan dari kiri ke kanan (kartu ke-7 muncul di kedua gambar sebagai jangkar tumpang-tindih — JANGAN dihitung dua kali!).
+   - Untuk kartu J, Q, K IDNPoker, periksa ikon kembang kecil hitam/merah tepat di bawah huruf pojok kiri-atas (JANGAN tertukar ♠ dengan ♣!).
+   - Pada kartu angka IDNPoker (2–10), cocokkan pip kecil di bawah angka pojok kiri-atas dengan pip besar di tengah kartu (sekop ♠ 1 puncak lancip; keriting ♣ 3 bulatan semanggi; hati ♥ 2 lengkungan; wajik ♦ belah ketupat).`;
 
 export interface SingleScanResponse {
   mode: 'single';
@@ -321,81 +475,6 @@ export async function scanSingleHandFromImage(
       ? `\nPERCOBAAN ULANG (${retryAttempt + 1}): Scan sebelumnya baru menemukan ${prev.length}/13 kartu (${prev.join(', ')}). Periksa lebih teliti kartu-kartu yang tumpang tindih di sela kiri/kanan agar genap 13 kartu yang benar.`
       : '';
 
-  const prompt = `Baca seluruh 13 kartu pemain utama dari gambar Capsa Susun (PKV Games / IDNPoker / Meja Biru) ini.${platformNote}${exclusionHint}${retryHint}
-
-Instruksi:
-- Jika gambar menampilkan beberapa kursi, fokus pada kursi utama (posisi bawah atau kiri-bawah yang paling jelas) atau jika sudah di-crop ke 1 tangan, baca seluruh 13 kartu dari kiri ke kanan.
-- Jika tersusun 3 baris (Atas 3, Tengah 5, Bawah 5), isi front (3), middle (5), back (5) dan allCards (13). Jika kipas belum disusun, biarkan front/middle/back [] dan isi allCards.`;
-
-  // Fast ThinkingLevel.LOW for Pass 1 ("cepat kilat"), MEDIUM on automatic retry pass
-  const thinkingLevel = retryAttempt > 0 ? ThinkingLevel.MEDIUM : ThinkingLevel.LOW;
-
-  const response = await generateVisionJson(ai, {
-    contents: {
-      parts: [
-        {
-          inlineData: {
-            mimeType: trimmed.mimeType,
-            data: trimmed.data,
-          },
-        },
-        { text: prompt },
-      ],
-    },
-    systemInstruction: CAPSA_DECK_VISUAL_GUIDE,
-    thinkingLevel,
-    responseSchema: {
-      type: Type.OBJECT,
-      properties: {
-        platformGuess: {
-          type: Type.STRING,
-          description: 'Nama tampilan: PKV Games, IDNPoker, Capsa Meja Biru, atau Lainnya.',
-        },
-        front: {
-          type: Type.ARRAY,
-          items: { type: Type.STRING },
-          description: '3 kartu baris atas/kepala jika tersusun 3-5-5, atau [].',
-        },
-        middle: {
-          type: Type.ARRAY,
-          items: { type: Type.STRING },
-          description: '5 kartu baris tengah/badan jika tersusun 3-5-5, atau [].',
-        },
-        back: {
-          type: Type.ARRAY,
-          items: { type: Type.STRING },
-          description: '5 kartu baris bawah/kaki jika tersusun 3-5-5, atau [].',
-        },
-        allCards: {
-          type: Type.ARRAY,
-          items: { type: Type.STRING },
-          description: 'Semua 13 kartu tangan pemain (contoh: AS, 10H, KD, 7C).',
-        },
-        uncertainCards: {
-          type: Type.ARRAY,
-          items: { type: Type.STRING },
-          description: 'Kartu dari allCards yang buram/agak samar.',
-        },
-        notes: {
-          type: Type.STRING,
-          description: 'Catatan singkat kondisi foto.',
-        },
-      },
-      required: ['platformGuess', 'front', 'middle', 'back', 'allCards', 'uncertainCards', 'notes'],
-    },
-  });
-
-  const rawText = (response.text ?? '{}').trim();
-  const parsed = JSON.parse(rawText) as {
-    platformGuess?: string;
-    front?: string[];
-    middle?: string[];
-    back?: string[];
-    allCards?: string[];
-    uncertainCards?: string[];
-    notes?: string;
-  };
-
   const dedupeNormalize = (list: unknown, maxLen: number): string[] => {
     if (!Array.isArray(list)) return [];
     const seen = new Set<string>();
@@ -408,6 +487,232 @@ Instruksi:
       }
     }
     return out;
+  };
+
+  const singleSchema = {
+    type: Type.OBJECT,
+    properties: {
+      platformGuess: {
+        type: Type.STRING,
+        description: 'Nama tampilan: PKV Games, IDNPoker, Capsa Meja Biru, atau Lainnya.',
+      },
+      front: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description: '3 kartu baris atas/kepala jika tersusun 3-5-5, atau [].',
+      },
+      middle: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description: '5 kartu baris tengah/badan jika tersusun 3-5-5, atau [].',
+      },
+      back: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description: '5 kartu baris bawah/kaki jika tersusun 3-5-5, atau [].',
+      },
+      allCards: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description: 'Semua 13 kartu tangan pemain (contoh: AS, 10H, KD, 7C).',
+      },
+      uncertainCards: {
+        type: Type.ARRAY,
+        items: { type: Type.STRING },
+        description: 'Kartu dari allCards yang buram/agak samar.',
+      },
+      notes: {
+        type: Type.STRING,
+        description: 'Catatan singkat kondisi foto.',
+      },
+    },
+    required: ['platformGuess', 'front', 'middle', 'back', 'allCards', 'uncertainCards', 'notes'],
+  };
+
+  const shouldZoomIdnTray =
+    !options?.platformHint || options.platformHint === 'idn' || options.platformHint === 'auto';
+  const idnTrayCrops = shouldZoomIdnTray
+    ? await buildIdnBottomTrayCrops(trimmed.data, trimmed.mimeType)
+    : [];
+
+  // Ultra-fast IDNPoker bottom-tray pass (~2–3 seconds) using 2 lightweight zoomed JPEG strips
+  if (idnTrayCrops.length === 2 && retryAttempt === 0) {
+    try {
+      const trayParts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> = [
+        { text: `${idnTrayCrops[0].label}:` },
+        { inlineData: { mimeType: idnTrayCrops[0].mimeType, data: idnTrayCrops[0].data } },
+        { text: `${idnTrayCrops[1].label}:` },
+        { inlineData: { mimeType: idnTrayCrops[1].mimeType, data: idnTrayCrops[1].data } },
+        {
+          text: `Baca tepat 13 kartu unik berurutan dari kiri ke kanan dari deret bawah IDNPoker ini (format AS, 10H, KD, 7C).${exclusionHint}
+- Kartu ke-7 muncul di kedua gambar sebagai jangkar tumpang-tindih (JANGAN dihitung 2 kali).
+- Teliti ikon kembang kecil di bawah huruf J/Q/K dan angka (♠ sekop 1 puncak lancip vs ♣ keriting 3 bulatan semanggi; ♥ hati 2 lengkungan vs ♦ wajik lancip).
+- Jika di tray ini tidak terlihat 13 kartu putih (misal kartu sudah dipindah ke kotak tengah), kembalikan allCards sesuai yang terlihat saja.`,
+        },
+      ];
+      const trayRes = await generateFastVisionJson(ai, {
+        contents: { parts: trayParts },
+        systemInstruction: CAPSA_DECK_VISUAL_GUIDE,
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            allCards: { type: Type.ARRAY, items: { type: Type.STRING } },
+            uncertainCards: { type: Type.ARRAY, items: { type: Type.STRING } },
+          },
+          required: ['allCards', 'uncertainCards'],
+        },
+      });
+      const trayParsed = JSON.parse((trayRes.text ?? '{}').trim()) as {
+        allCards?: string[];
+        uncertainCards?: string[];
+      };
+      const trayCards = dedupeNormalize(trayParsed.allCards, 13);
+      if (trayCards.length === 13) {
+        const traySet = new Set(trayCards);
+        return {
+          mode: 'single',
+          platformGuess: 'IDNPoker',
+          cards: trayCards,
+          arrangement: null,
+          uncertainCards: dedupeNormalize(trayParsed.uncertainCards, 13).filter((c) => traySet.has(c)),
+          notes: 'IDNPoker Tray Cepat (13/13)',
+        };
+      }
+    } catch {
+      // Fall through cleanly to full-frame scan below
+    }
+  }
+
+  // When the bottom tray doesn't contain 13 cards, try zoomed IDNPoker center 3-5-5 box (~3s)
+  const idnCenterBox = shouldZoomIdnTray
+    ? await buildIdnCenterBoardCrop(trimmed.data, trimmed.mimeType)
+    : null;
+
+  if (idnCenterBox && retryAttempt === 0) {
+    try {
+      const boxParts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> = [
+        { text: `${idnCenterBox.label}:` },
+        { inlineData: { mimeType: idnCenterBox.mimeType, data: idnCenterBox.data } },
+        {
+          text: `Baca kotak 3-5-5 IDNPoker ini baris demi baris dari kiri ke kanan (format AS, 10H, KD, 7C):${exclusionHint}
+- Baris Atas (front): tepat 3 kartu (rata kiri).
+- Baris Tengah (middle): tepat 5 kartu.
+- Baris Bawah (back): tepat 5 kartu.
+- WAJIB TELITI ikon kembang kecil hitam tepat di bawah huruf J/Q/K dan angka!
+  * ♠ Sekop: 1 puncak lancip atas, dasar lebar bulat.
+  * ♣ Keriting: 3 bulatan semanggi terpisah jelas.
+- Pastikan TIDAK ADA kartu kembar/duplikat di antara 13 kartu (setiap K/Q/J/A punya kembang berbeda).`,
+        },
+      ];
+      const boxRes = await generateFastVisionJson(ai, {
+        contents: { parts: boxParts },
+        systemInstruction: CAPSA_DECK_VISUAL_GUIDE,
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            front: { type: Type.ARRAY, items: { type: Type.STRING } },
+            middle: { type: Type.ARRAY, items: { type: Type.STRING } },
+            back: { type: Type.ARRAY, items: { type: Type.STRING } },
+            uncertainCards: { type: Type.ARRAY, items: { type: Type.STRING } },
+          },
+          required: ['front', 'middle', 'back', 'uncertainCards'],
+        },
+      });
+      const bp = JSON.parse((boxRes.text ?? '{}').trim()) as {
+        front?: string[];
+        middle?: string[];
+        back?: string[];
+        uncertainCards?: string[];
+      };
+      const f = dedupeNormalize(bp.front, 3);
+      const m = dedupeNormalize(bp.middle, 5);
+      const b = dedupeNormalize(bp.back, 5);
+      const boxSet = new Set<string>();
+      const boxCards: string[] = [];
+      for (const c of [...f, ...m, ...b]) {
+        if (!boxSet.has(c) && boxCards.length < 13) {
+          boxSet.add(c);
+          boxCards.push(c);
+        }
+      }
+      if (boxCards.length === 13 && f.length === 3 && m.length === 5 && b.length === 5) {
+        return {
+          mode: 'single',
+          platformGuess: 'IDNPoker',
+          cards: boxCards,
+          arrangement: { front: f, middle: m, back: b },
+          uncertainCards: dedupeNormalize(bp.uncertainCards, 13).filter((c) => boxSet.has(c)),
+          notes: 'IDNPoker Kotak 3-5-5 Cepat (13/13)',
+        };
+      }
+    } catch {
+      // Fall through cleanly to full-frame scan below
+    }
+  }
+
+  const trayNote =
+    idnTrayCrops.length > 0
+      ? '\n- Gambar tambahan berisi perbesaran deret 13 kartu bawah atau kotak 3-5-5 tengah IDNPoker. Gunakan gambar perbesaran itu untuk memverifikasi angka dan ikon kembang kecil (terutama ♠ vs ♣ pada J/Q/K) hingga genap 13 kartu unik.'
+      : '';
+
+  const prompt = `Baca seluruh 13 kartu pemain utama dari gambar Capsa Susun (PKV Games / IDNPoker / Meja Biru) ini.${platformNote}${exclusionHint}${retryHint}
+
+Instruksi:
+- Jika gambar menampilkan beberapa kursi, fokus pada kursi utama (posisi bawah atau kiri-bawah yang paling jelas) atau jika sudah di-crop ke 1 tangan, baca seluruh 13 kartu dari kiri ke kanan.${trayNote}
+- Jika tersusun 3 baris (Atas 3, Tengah 5, Bawah 5), isi front (3), middle (5), back (5) dan allCards (13). Jika kipas belum disusun, biarkan front/middle/back [] dan isi allCards.`;
+
+  const parts: Array<{ inlineData: { mimeType: string; data: string } } | { text: string }> = [
+    {
+      inlineData: {
+        mimeType: trimmed.mimeType,
+        data: trimmed.data,
+      },
+    },
+  ];
+  if (idnCenterBox) {
+    parts.push({ text: `${idnCenterBox.label}:` });
+    parts.push({
+      inlineData: {
+        mimeType: idnCenterBox.mimeType,
+        data: idnCenterBox.data,
+      },
+    });
+  }
+  for (const crop of idnTrayCrops) {
+    parts.push({ text: `${crop.label}:` });
+    parts.push({
+      inlineData: {
+        mimeType: crop.mimeType,
+        data: crop.data,
+      },
+    });
+  }
+  parts.push({ text: prompt });
+
+  // Fast flash-lite on Pass 1 so scans stay crisp within the 45s game timer; hydrogen on retry
+  const response =
+    retryAttempt === 0
+      ? await generateFastVisionJson(ai, {
+          contents: { parts },
+          systemInstruction: CAPSA_DECK_VISUAL_GUIDE,
+          responseSchema: singleSchema,
+        })
+      : await generateVisionJson(ai, {
+          contents: { parts },
+          systemInstruction: CAPSA_DECK_VISUAL_GUIDE,
+          thinkingLevel: ThinkingLevel.LOW,
+          responseSchema: singleSchema,
+        });
+
+  const rawText = (response.text ?? '{}').trim();
+  const parsed = JSON.parse(rawText) as {
+    platformGuess?: string;
+    front?: string[];
+    middle?: string[];
+    back?: string[];
+    allCards?: string[];
+    uncertainCards?: string[];
+    notes?: string;
   };
 
   const front = dedupeNormalize(parsed.front, 3);

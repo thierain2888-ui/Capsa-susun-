@@ -26,6 +26,11 @@ interface ApkRoomMeta {
   strategyRev: string;
   seriDuplicateCards: string[];
   seriUpdatedAt: number;
+  cachedStrategyKey: string;
+  cachedStrategyResult: {
+    effectiveMode: 'normal' | 'keliling';
+    strategy: Record<string, unknown>;
+  } | null;
 }
 
 const ALL_DECK_CARDS: string[] = ['S', 'H', 'C', 'D'].flatMap((suit) =>
@@ -258,6 +263,8 @@ export function registerApkV310Routes(app: Express, deps: RegisterApkV310Deps) {
         strategyRev: '0',
         seriDuplicateCards: [],
         seriUpdatedAt: Date.now(),
+        cachedStrategyKey: '',
+        cachedStrategyResult: null,
       };
       metaMap.set(code, meta);
     }
@@ -497,131 +504,137 @@ export function registerApkV310Routes(app: Express, deps: RegisterApkV310Deps) {
       return;
     }
 
-    // Check if any Beta seat (P1-P3) can become Raja Keliling (sweep all 3 opponents)
-    const rajaResult = findRajaKelilingSeat(
-      room.seats.map((s) => ({
-        seat: s.seat,
-        name: s.name,
-        cards: s.cards,
-        arrangement: s.seat === 4 ? indukArr : s.arrangement,
-      })),
-    );
-    const effectiveMode: 'normal' | 'keliling' = rajaResult ? 'keliling' : meta.strategyMode;
-    const kingSlot = rajaResult ? seatToSlot(rajaResult.seat as SeatNumber) : '';
+    const indukSig = `${indukArr.front.join(',')}|${indukArr.middle.join(',')}|${indukArr.back.join(',')}`;
+    const cacheKey = `${deckSignature(room)}|${meta.strategyMode}|${room.shareOpponent ? 1 : 0}|${indukSig}`;
 
-    // Solve each Beta seat against Induk's full pivot universe (NEVER trusting Induk's initial layout!)
-    const playersObj: Record<string, unknown> = {};
-    const rankingEntries: Array<{ slot: string; netPoints: number; wins: number }> = [];
-
-    const oppInput: OpponentHandInput = {
-      seat: 4,
-      name: 'INDUK',
-      cards: p4.cards,
-      apparentArrangement: indukArr,
-    };
-
-    for (const s of room.seats.slice(0, 3)) {
-      const slotKey = seatToSlot(s.seat);
-      if (s.cards.length !== 13) continue;
-
-      const isKing = rajaResult !== null && rajaResult.seat === s.seat;
-      const allOtherOpps: OpponentHandInput[] = room.seats
-        .filter((o) => o.seat !== s.seat && o.cards.length === 13)
-        .map((o) => ({
-          seat: o.seat,
-          name: o.seat === 4 ? 'INDUK' : `P${o.seat}`,
-          cards: o.cards,
-          apparentArrangement: o.seat === 4 ? indukArr : o.arrangement,
-        }));
-
-      const analysis = solveAntiBustAgainstOpponents(
-        s.cards,
-        isKing ? allOtherOpps : [oppInput],
+    let cached = meta.cachedStrategyKey === cacheKey ? meta.cachedStrategyResult : null;
+    if (!cached) {
+      // Check if any Beta seat (P1-P3) can become Raja Keliling (sweep all 3 opponents)
+      const rajaResult = findRajaKelilingSeat(
+        room.seats.map((s) => ({
+          seat: s.seat,
+          name: s.name,
+          cards: s.cards,
+          arrangement: s.seat === 4 ? indukArr : s.arrangement,
+        })),
       );
+      const effectiveMode: 'normal' | 'keliling' = rajaResult ? 'keliling' : meta.strategyMode;
+      const kingSlot = rajaResult ? seatToSlot(rajaResult.seat as SeatNumber) : '';
 
-      // Strictly choose antiBustBest (fewest bustCount FIRST across opponent pivots),
-      // unless this player is promoted to Raja Keliling
-      let chosenArr: CapsaArrangement | null = null;
-      let summary = '';
-      let kelilingRole = 'normal';
-      let setorOk = false;
+      // Solve each Beta seat against Induk's full pivot universe + exact adversarial bust verification
+      const playersObj: Record<string, unknown> = {};
+      const rankingEntries: Array<{ slot: string; netPoints: number; wins: number }> = [];
 
-      if (isKing && rajaResult) {
-        chosenArr = rajaResult.arrangement;
-        kelilingRole = 'king';
-        summary = rajaResult.guaranteed
-          ? 'RAJA KELILING AMAN (tahan pindah kartu musuh!)'
-          : `Peluang RAJA KELILING (${rajaResult.scoopWinCount}/${rajaResult.totalVariations} skenario)`;
-      } else if (analysis) {
-        // In Anti-Bust mode, always prioritize minimum bustCount across Induk's pivot rearrangements
-        const bestRec = analysis.antiBust;
-        chosenArr = bestRec.arrangement;
-        if (bestRec.bustCount === 0) {
-          summary = `Aman Anti-Bust (0/${bestRec.totalVariations} tembus vs variasi musuh)`;
-        } else {
-          summary = `Peringatan: ${bestRec.bustCount}/${bestRec.totalVariations} skenario berisiko tembus (susunan risiko terkecil dipilih)`;
-        }
-        if (effectiveMode === 'keliling' && rajaResult) {
-          kelilingRole = 'companion';
-          setorOk = true;
-        }
-      } else {
-        chosenArr = pickBestArrangementForSeat(s.cards, s.arrangement);
-      }
-
-      if (!chosenArr) continue;
-
-      const cmpVsInduk = compareCapsaPlayers(chosenArr, indukArr);
-      const wins =
-        (cmpVsInduk.frontWin > 0 ? 1 : 0) +
-        (cmpVsInduk.middleWin > 0 ? 1 : 0) +
-        (cmpVsInduk.backWin > 0 ? 1 : 0);
-      const netPoints = cmpVsInduk.pointsDelta;
-      const special = detectSpecialHand(s.cards);
-
-      playersObj[slotKey] = {
-        ...formatPlanObj(chosenArr),
-        bottomOutcome: outcomeTag(cmpVsInduk.backWin),
-        middleOutcome: outcomeTag(cmpVsInduk.middleWin),
-        topOutcome: outcomeTag(cmpVsInduk.frontWin),
-        wins,
-        netPoints,
-        special: special ? special.title : '',
-        summary,
-        kelilingRole,
-        setorOk,
+      const oppInput: OpponentHandInput = {
+        seat: 4,
+        name: 'INDUK',
+        cards: p4.cards,
+        apparentArrangement: indukArr,
       };
 
-      rankingEntries.push({ slot: slotKey, netPoints, wins });
-    }
+      for (const s of room.seats.slice(0, 3)) {
+        const slotKey = seatToSlot(s.seat);
+        if (s.cards.length !== 13) continue;
 
-    rankingEntries.sort((a, b) => {
-      if (b.netPoints !== a.netPoints) return b.netPoints - a.netPoints;
-      return b.wins - a.wins;
-    });
+        const isKing = rajaResult !== null && rajaResult.seat === s.seat;
+        const analysis = isKing ? null : solveAntiBustAgainstOpponents(s.cards, [oppInput]);
 
-    const indukPayload = room.shareOpponent
-      ? {
-          ...formatPlanObj(indukArr),
-          valid: validateArrangement(indukArr).isValid,
-          foulReason: validateArrangement(indukArr).reason ?? '',
+        // Strictly choose antiBust (fewest bustCount FIRST across ALL opponent pivots & adversarial check),
+        // unless this player is promoted to Raja Keliling
+        let chosenArr: CapsaArrangement | null = null;
+        let summary = '';
+        let kelilingRole = 'normal';
+        let setorOk = false;
+
+        if (isKing && rajaResult) {
+          chosenArr = rajaResult.arrangement;
+          kelilingRole = 'king';
+          summary = rajaResult.guaranteed
+            ? `RAJA KELILING PASTI (sapu semua ${rajaResult.totalVariations} skenario pindah kartu musuh!)`
+            : `Peluang RAJA KELILING (${rajaResult.scoopWinCount}/${rajaResult.totalVariations} skenario, bust: ${rajaResult.bustCount})`;
+        } else if (analysis) {
+          const bestRec = analysis.antiBust;
+          chosenArr = bestRec.arrangement;
+          const trapNote =
+            analysis.bustReducedTo < analysis.bustReducedFrom
+              ? ` · jebakan awal dihindari (${analysis.bustReducedFrom}→${analysis.bustReducedTo})`
+              : analysis.aggressiveIsTrap
+                ? ' · waspada perubahan musuh'
+                : '';
+          if (bestRec.bustCount === 0) {
+            summary = `Kebal Anti-Bust (0/${bestRec.totalVariations} tembus · cek penuh lawan)${trapNote}`;
+          } else {
+            summary = `Peringatan: bust tak terhindarkan (${bestRec.bustCount}/${bestRec.totalVariations} risiko, dipilih paling aman)${trapNote}`;
+          }
+          if (effectiveMode === 'keliling' && rajaResult) {
+            kelilingRole = 'companion';
+            setorOk = true;
+          }
+        } else {
+          chosenArr = pickBestArrangementForSeat(s.cards, s.arrangement);
         }
-      : null;
+
+        if (!chosenArr) continue;
+
+        const cmpVsInduk = compareCapsaPlayers(chosenArr, indukArr);
+        const wins =
+          (cmpVsInduk.frontWin > 0 ? 1 : 0) +
+          (cmpVsInduk.middleWin > 0 ? 1 : 0) +
+          (cmpVsInduk.backWin > 0 ? 1 : 0);
+        const netPoints = cmpVsInduk.pointsDelta;
+        const special = detectSpecialHand(s.cards);
+
+        playersObj[slotKey] = {
+          ...formatPlanObj(chosenArr),
+          bottomOutcome: outcomeTag(cmpVsInduk.backWin),
+          middleOutcome: outcomeTag(cmpVsInduk.middleWin),
+          topOutcome: outcomeTag(cmpVsInduk.frontWin),
+          wins,
+          netPoints,
+          special: special ? special.title : '',
+          summary,
+          kelilingRole,
+          setorOk,
+        };
+
+        rankingEntries.push({ slot: slotKey, netPoints, wins });
+      }
+
+      rankingEntries.sort((a, b) => {
+        if (b.netPoints !== a.netPoints) return b.netPoints - a.netPoints;
+        return b.wins - a.wins;
+      });
+
+      const indukPayload = room.shareOpponent
+        ? {
+            ...formatPlanObj(indukArr),
+            valid: validateArrangement(indukArr).isValid,
+            foulReason: validateArrangement(indukArr).reason ?? '',
+          }
+        : null;
+
+      cached = {
+        effectiveMode,
+        strategy: {
+          kingSlot,
+          mode: effectiveMode,
+          ranking: rankingEntries.map((r) => r.slot),
+          induk: indukPayload,
+          players: playersObj,
+        },
+      };
+      meta.cachedStrategyKey = cacheKey;
+      meta.cachedStrategyResult = cached;
+    }
 
     res.json({
       ok: true,
       hasInduk: true,
       indukSeq: meta.indukSeq,
-      strategyMode: effectiveMode,
+      strategyMode: cached.effectiveMode,
       strategyRev: meta.strategyRev,
       autoSusun,
-      strategy: {
-        kingSlot,
-        mode: effectiveMode,
-        ranking: rankingEntries.map((r) => r.slot),
-        induk: indukPayload,
-        players: playersObj,
-      },
+      strategy: cached.strategy,
     });
   });
 

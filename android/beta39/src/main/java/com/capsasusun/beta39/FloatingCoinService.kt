@@ -27,6 +27,7 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
@@ -80,16 +81,37 @@ class FloatingCoinService : Service() {
         createNotificationChannel()
     }
 
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            mainHandler.post {
+                teardownProjection()
+                updateCoinUi("STOP", false, "Izin tangkap layar berhenti. Aktifkan ulang dari app.")
+            }
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val notification = buildNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIF_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
-            )
-        } else {
-            startForeground(NOTIF_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIF_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                )
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+        } catch (e: Exception) {
+            mainHandler.post {
+                Toast.makeText(
+                    this,
+                    "Gagal mulai layanan layar: ${e.message ?: "cek izin notifikasi/layar"}",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            stopSelf()
+            return START_NOT_STICKY
         }
 
         if (intent == null) return START_NOT_STICKY
@@ -102,16 +124,23 @@ class FloatingCoinService : Service() {
             intent.getParcelableExtra(EXTRA_DATA)
         }
 
-        serverUrl = intent.getStringExtra(EXTRA_SERVER_URL) ?: getString(R.string.default_server_url)
+        serverUrl = (intent.getStringExtra(EXTRA_SERVER_URL) ?: "").trim().trimEnd('/')
+            .ifEmpty { getString(R.string.default_server_url) }
         roomCode = intent.getStringExtra(EXTRA_ROOM_CODE) ?: "9198"
         seat = intent.getIntExtra(EXTRA_SEAT, 1)
         autoWatch = intent.getBooleanExtra(EXTRA_AUTO_WATCH, true)
 
         if (resultCode == Activity.RESULT_OK && data != null) {
-            setupProjection(resultCode, data)
+            // Show floating coin FIRST so it always appears even if projection takes a moment
             showOverlay()
-            if (autoWatch) {
-                startAutoWatchLoop()
+            try {
+                setupProjection(resultCode, data)
+                if (autoWatch) {
+                    startAutoWatchLoop()
+                }
+                updateCoinUi("SCAN", false, "Koin P$seat aktif! Buka meja IDN.")
+            } catch (e: Exception) {
+                updateCoinUi("ERR", false, "Layar belum siap: ${e.message ?: "ulangi izin layar"}")
             }
         } else {
             stopSelf()
@@ -124,7 +153,11 @@ class FloatingCoinService : Service() {
         teardownProjection()
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         val projection = mpm.getMediaProjection(resultCode, data)
+            ?: throw IllegalStateException("MediaProjection kosong")
         mediaProjection = projection
+
+        // REQUIRED on Android 14+ (API 34): must register callback BEFORE createVirtualDisplay()
+        projection.registerCallback(projectionCallback, mainHandler)
 
         // Downscale virtual display slightly for fast zero-lag capture
         val capW = if (screenWidth > 1080) 1080 else screenWidth
@@ -132,7 +165,7 @@ class FloatingCoinService : Service() {
 
         val reader = ImageReader.newInstance(capW, capH, PixelFormat.RGBA_8888, 2)
         imageReader = reader
-        virtualDisplay = projection?.createVirtualDisplay(
+        virtualDisplay = projection.createVirtualDisplay(
             "Beta39ScreenReader",
             capW,
             capH,
@@ -140,7 +173,7 @@ class FloatingCoinService : Service() {
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             reader.surface,
             null,
-            null
+            mainHandler
         )
     }
 
@@ -171,12 +204,12 @@ class FloatingCoinService : Service() {
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
             layoutFlag,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = 40
-            y = 260
+            x = 24
+            y = 220
         }
 
         var initX = 0
@@ -224,7 +257,16 @@ class FloatingCoinService : Service() {
             true
         }
 
-        windowManager.addView(view, params)
+        try {
+            windowManager.addView(view, params)
+        } catch (e: Exception) {
+            overlayView = null
+            Toast.makeText(
+                this,
+                "Koin gagal muncul — cek izin 'Tampil di atas aplikasi lain'!",
+                Toast.LENGTH_LONG
+            ).show()
+        }
     }
 
     private fun startAutoWatchLoop() {
@@ -445,11 +487,18 @@ class FloatingCoinService : Service() {
     }
 
     private fun teardownProjection() {
-        virtualDisplay?.release()
+        try {
+            virtualDisplay?.release()
+        } catch (_: Exception) {}
         virtualDisplay = null
-        imageReader?.close()
+        try {
+            imageReader?.close()
+        } catch (_: Exception) {}
         imageReader = null
-        mediaProjection?.stop()
+        try {
+            mediaProjection?.unregisterCallback(projectionCallback)
+            mediaProjection?.stop()
+        } catch (_: Exception) {}
         mediaProjection = null
     }
 

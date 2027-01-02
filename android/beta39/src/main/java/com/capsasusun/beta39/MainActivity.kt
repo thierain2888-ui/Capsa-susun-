@@ -45,13 +45,17 @@ class MainActivity : AppCompatActivity() {
                     putExtra(FloatingCoinService.EXTRA_SEAT, seat)
                     putExtra(FloatingCoinService.EXTRA_AUTO_WATCH, autoWatch)
                 }
-                ContextCompat.startForegroundService(this, serviceIntent)
-                tvStatus.text = if (autoWatch) {
-                    "Koin Mengambang P$seat + Auto-Baca aktif (Kamar $roomCode). Buka game, kartu terbaca otomatis ke Induk!"
-                } else {
-                    "Koin Mengambang P$seat aktif (Kamar $roomCode). Ketuk koin saat kartu muncul!"
+                try {
+                    ContextCompat.startForegroundService(this, serviceIntent)
+                    tvStatus.text = if (autoWatch) {
+                        "Koin Mengambang P$seat + Auto-Baca aktif (Kamar $roomCode). Buka game, kartu terbaca otomatis ke Induk!"
+                    } else {
+                        "Koin Mengambang P$seat aktif (Kamar $roomCode). Ketuk koin saat kartu muncul!"
+                    }
+                    etServerUrl.postDelayed({ moveTaskToBack(true) }, 350L)
+                } catch (e: Exception) {
+                    tvStatus.text = "Gagal memunculkan koin: ${e.message ?: "cek izin layar & notifikasi"}"
                 }
-                moveTaskToBack(true)
             } else {
                 tvStatus.text = "Izin tangkap layar dibatalkan. Tekan Munculkan Koin Mengambang lagi."
             }
@@ -73,8 +77,9 @@ class MainActivity : AppCompatActivity() {
         tvStatus = findViewById(R.id.tvStatus)
 
         val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val savedUrl = prefs.getString(KEY_SERVER_URL, getString(R.string.default_server_url))
-        val savedRoom = prefs.getString(KEY_ROOM_CODE, "9198")
+        val defaultUrl = getString(R.string.default_server_url)
+        val savedUrl = prefs.getString(KEY_SERVER_URL, defaultUrl)?.trim().orEmpty().ifEmpty { defaultUrl }
+        val savedRoom = prefs.getString(KEY_ROOM_CODE, "9198")?.trim().orEmpty().ifEmpty { "9198" }
         val savedSeat = prefs.getInt(KEY_SEAT, 1)
         val savedAuto = prefs.getBoolean(KEY_AUTO_WATCH, true)
 

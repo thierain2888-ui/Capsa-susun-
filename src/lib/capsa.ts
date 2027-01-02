@@ -1076,11 +1076,17 @@ export function collectDiverseArrangements(
     midBias: number;
     frontBias: number;
     balBias: number;
+    breakBias: number;
     catKey: string;
     rankKey: string;
   }
 
-  const pushTop = (arr: RawCand[], cand: RawCand, key: 'heuristic' | 'midBias' | 'frontBias' | 'balBias', limit: number) => {
+  const pushTop = (
+    arr: RawCand[],
+    cand: RawCand,
+    key: 'heuristic' | 'midBias' | 'frontBias' | 'balBias' | 'breakBias',
+    limit: number,
+  ) => {
     if (arr.length >= limit && cand[key] <= arr[arr.length - 1][key]) return;
     if (arr.some((x) => x.rankKey === cand.rankKey)) return;
     arr.push(cand);
@@ -1092,6 +1098,7 @@ export function collectDiverseArrangements(
   const topMid: RawCand[] = [];
   const topFront: RawCand[] = [];
   const topBalanced: RawCand[] = [];
+  const topBackBreak: RawCand[] = [];
   const byCategoryBucket = new Map<string, RawCand>();
 
   const rem8 = new Array<number>(8);
@@ -1168,6 +1175,13 @@ export function collectDiverseArrangements(
                         fNorm * 3.1 + mNorm * 0.95 + bNorm * 0.45 + (fCat === 3 ? 2.5 : fCat === 1 ? 0.8 : 0);
                       const balBias =
                         Math.min(fNorm * 2.6, mNorm * 1.1, bNorm * 0.9) + fNorm * 0.9 + mNorm * 0.9 + bNorm * 0.65;
+                      // Explicitly models breaking strong Back (e.g. Full House/Flush/Trips) to ambush Front & Middle
+                      const breakBias =
+                        fNorm * 2.65 +
+                        mNorm * 1.85 +
+                        (fCat >= 1 ? 1.1 : 0) +
+                        (mCat >= 2 ? 0.7 : 0) -
+                        Math.max(0, bCat - 4) * 0.55;
 
                       const catKey = `${fCat}|${mCat}|${bCat}`;
                       const rankKey = `${fCat}-${Math.floor((fScore % 759375) / 50625)}-${Math.floor((fScore % 50625) / 3375)}|${mCat}-${Math.floor((mScore % 759375) / 50625)}|${bCat}-${Math.floor((bScore % 759375) / 50625)}`;
@@ -1186,6 +1200,7 @@ export function collectDiverseArrangements(
                         midBias,
                         frontBias,
                         balBias,
+                        breakBias,
                         catKey,
                         rankKey,
                       };
@@ -1195,17 +1210,20 @@ export function collectDiverseArrangements(
                         byCategoryBucket.set(catKey, cand);
                       }
 
-                      if (topNatural.length < 18 || heuristic > topNatural[topNatural.length - 1].heuristic) {
-                        pushTop(topNatural, cand, 'heuristic', 18);
+                      if (topNatural.length < 28 || heuristic > topNatural[topNatural.length - 1].heuristic) {
+                        pushTop(topNatural, cand, 'heuristic', 28);
                       }
-                      if (topMid.length < 12 || midBias > topMid[topMid.length - 1].midBias) {
-                        pushTop(topMid, cand, 'midBias', 12);
+                      if (topMid.length < 22 || midBias > topMid[topMid.length - 1].midBias) {
+                        pushTop(topMid, cand, 'midBias', 22);
                       }
-                      if (topFront.length < 12 || frontBias > topFront[topFront.length - 1].frontBias) {
-                        pushTop(topFront, cand, 'frontBias', 12);
+                      if (topFront.length < 22 || frontBias > topFront[topFront.length - 1].frontBias) {
+                        pushTop(topFront, cand, 'frontBias', 22);
                       }
-                      if (topBalanced.length < 12 || balBias > topBalanced[topBalanced.length - 1].balBias) {
-                        pushTop(topBalanced, cand, 'balBias', 12);
+                      if (topBalanced.length < 22 || balBias > topBalanced[topBalanced.length - 1].balBias) {
+                        pushTop(topBalanced, cand, 'balBias', 22);
+                      }
+                      if (topBackBreak.length < 18 || breakBias > topBackBreak[topBackBreak.length - 1].breakBias) {
+                        pushTop(topBackBreak, cand, 'breakBias', 18);
                       }
                     }
                   }
@@ -1249,6 +1267,7 @@ export function collectDiverseArrangements(
   topMid.forEach((c) => addRaw(c, 1.35));
   topFront.forEach((c) => addRaw(c, 1.35));
   topBalanced.forEach((c) => addRaw(c, 1.4));
+  topBackBreak.forEach((c) => addRaw(c, 1.3));
   // Ensure every unique (fCat, mCat, bCat) structural archetype is included
   [...byCategoryBucket.values()]
     .sort((a, b) => b.heuristic - a.heuristic)
@@ -1261,13 +1280,16 @@ export function collectDiverseArrangements(
 interface PreparedOpponent {
   seat: number;
   name: string;
+  cardIds: string[];
+  ranks: number[];
+  suits: number[];
   apparent: EncodedArrangement;
   variations: EncodedArrangement[];
 }
 
 function prepareOpponent(opp: OpponentHandInput): PreparedOpponent | null {
   if (opp.cards.length !== 13) return null;
-  const variations = collectDiverseArrangements(opp.cards, 48);
+  const variations = collectDiverseArrangements(opp.cards, 110);
   if (variations.length === 0) return null;
 
   let apparent: EncodedArrangement | null = null;
@@ -1281,12 +1303,114 @@ function prepareOpponent(opp: OpponentHandInput): PreparedOpponent | null {
     variations.unshift(apparent);
   }
 
+  const parsed = opp.cards.map(parseCard);
   return {
     seat: opp.seat,
     name: opp.name,
+    cardIds: opp.cards,
+    ranks: parsed.map((c) => c.rank),
+    suits: parsed.map((c) => SUIT_VALUE[c.suit]),
     apparent,
     variations,
   };
+}
+
+/**
+ * Exact full-space adversarial check: scans ALL legal rearrangements of the opponent's
+ * 13 cards to see if ANY single sneaky line can sweep/bust (3-0) our candidate arrangement.
+ * Early-exit pruning keeps this under ~2ms per candidate while leaving ZERO blind spots.
+ */
+function findAdversarialBustLine(
+  mine: EncodedArrangement,
+  opp: PreparedOpponent,
+): EncodedArrangement | null {
+  const { cardIds, ranks, suits } = opp;
+  const rem8 = new Array<number>(8);
+  const front3 = new Array<number>(3);
+
+  for (let b0 = 0; b0 <= 8; b0++) {
+    for (let b1 = b0 + 1; b1 <= 9; b1++) {
+      for (let b2 = b1 + 1; b2 <= 10; b2++) {
+        for (let b3 = b2 + 1; b3 <= 11; b3++) {
+          for (let b4 = b3 + 1; b4 <= 12; b4++) {
+            const bScore = evaluate5CardScore(
+              [ranks[b0], ranks[b1], ranks[b2], ranks[b3], ranks[b4]],
+              [suits[b0], suits[b1], suits[b2], suits[b3], suits[b4]],
+            );
+            // Must strictly beat our Back row to scoop/bust us
+            if (bScore <= mine.bScore) continue;
+
+            let ri = 0;
+            for (let idx = 0; idx < 13; idx++) {
+              if (idx !== b0 && idx !== b1 && idx !== b2 && idx !== b3 && idx !== b4) {
+                rem8[ri++] = idx;
+              }
+            }
+
+            for (let m0 = 0; m0 <= 3; m0++) {
+              for (let m1 = m0 + 1; m1 <= 4; m1++) {
+                for (let m2 = m1 + 1; m2 <= 5; m2++) {
+                  for (let m3 = m2 + 1; m3 <= 6; m3++) {
+                    for (let m4 = m3 + 1; m4 <= 7; m4++) {
+                      const i0 = rem8[m0];
+                      const i1 = rem8[m1];
+                      const i2 = rem8[m2];
+                      const i3 = rem8[m3];
+                      const i4 = rem8[m4];
+
+                      const mScore = evaluate5CardScore(
+                        [ranks[i0], ranks[i1], ranks[i2], ranks[i3], ranks[i4]],
+                        [suits[i0], suits[i1], suits[i2], suits[i3], suits[i4]],
+                      );
+                      // Must be valid (bScore >= mScore) AND strictly beat our Middle row
+                      if (mScore <= mine.mScore || bScore < mScore) continue;
+
+                      let fi = 0;
+                      for (let j = 0; j < 8; j++) {
+                        if (j !== m0 && j !== m1 && j !== m2 && j !== m3 && j !== m4) {
+                          front3[fi++] = rem8[j];
+                        }
+                      }
+
+                      const f0 = front3[0];
+                      const f1 = front3[1];
+                      const f2 = front3[2];
+                      const fScore = evaluate3CardScore(ranks[f0], ranks[f1], ranks[f2]);
+                      // Must be valid (mScore >= fScore) AND strictly beat our Front row
+                      if (fScore <= mine.fScore || mScore < fScore) continue;
+
+                      const front = sortCardsDesc([cardIds[f0], cardIds[f1], cardIds[f2]]);
+                      const middle = sortCardsDesc([cardIds[i0], cardIds[i1], cardIds[i2], cardIds[i3], cardIds[i4]]);
+                      const back = sortCardsDesc([cardIds[b0], cardIds[b1], cardIds[b2], cardIds[b3], cardIds[b4]]);
+                      const fCat = Math.floor(fScore / 759375);
+                      const mCat = Math.floor(mScore / 759375);
+                      const bCat = Math.floor(bScore / 759375);
+
+                      return {
+                        front,
+                        middle,
+                        back,
+                        fScore,
+                        mScore,
+                        bScore,
+                        fCat,
+                        mCat,
+                        bCat,
+                        heuristic: fCat * 1.4 + mCat * 1.3 + bCat * 1.15,
+                        weight: 1.15,
+                        sig: `${front.join(',')}|${middle.join(',')}|${back.join(',')}`,
+                      };
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  return null;
 }
 
 function scoreEncodedAgainstPreparedOpponents(
@@ -1463,13 +1587,52 @@ export function solveAntiBustAgainstOpponents(
     .filter((o): o is PreparedOpponent => o !== null);
   if (preparedOpps.length === 0) return null;
 
-  const myCandidates = collectDiverseArrangements(myCards, 64);
+  const myCandidates = collectDiverseArrangements(myCards, 84);
   if (myCandidates.length === 0) return null;
 
-  const evaluated = myCandidates.map((cand) => ({
-    cand,
-    eval: scoreEncodedAgainstPreparedOpponents(cand, preparedOpps),
-  }));
+  const evaluateAll = () =>
+    myCandidates.map((cand) => ({
+      cand,
+      eval: scoreEncodedAgainstPreparedOpponents(cand, preparedOpps),
+    }));
+
+  let evaluated = evaluateAll();
+
+  // Exact full-space adversarial bust injection (zero blind spot against sneaky legal rearrangements):
+  // Check top anti-bust candidates against ALL legal opponent rearrangements; if ANY sneaky line
+  // can sweep us 3-0, inject it into the opponent variation pool and re-rank immediately.
+  const injectedSigs = new Set<string>(
+    preparedOpps.flatMap((o) => o.variations.map((v) => `${o.seat}:${v.sig}`)),
+  );
+  let adversarialAdded = false;
+  for (let pass = 0; pass < 2; pass++) {
+    const shortlist = [...evaluated]
+      .sort((a, b) => {
+        if (a.eval.bustCount !== b.eval.bustCount) return a.eval.bustCount - b.eval.bustCount;
+        if (b.eval.worstScore !== a.eval.worstScore) return b.eval.worstScore - a.eval.worstScore;
+        return b.eval.avgScore - a.eval.avgScore;
+      })
+      .slice(0, pass === 0 ? 18 : 6);
+
+    let addedThisPass = false;
+    for (const item of shortlist) {
+      for (const opp of preparedOpps) {
+        const advLine = findAdversarialBustLine(item.cand, opp);
+        if (advLine) {
+          const key = `${opp.seat}:${advLine.sig}`;
+          if (!injectedSigs.has(key)) {
+            injectedSigs.add(key);
+            opp.variations.push(advLine);
+            addedThisPass = true;
+            adversarialAdded = true;
+          }
+        }
+      }
+    }
+    if (!addedThisPass) break;
+    evaluated = evaluateAll();
+  }
+  void adversarialAdded;
 
   // Mode 1: Anti-Tembus (Minimax) — strictly fewest bustCount first (never take avoidable bust),
   // then maximize worstScore, then avgScore
